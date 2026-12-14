@@ -1,6 +1,6 @@
 cask "vital" do
-  version "0.1.7"
-  sha256 "d2be665c2705336fc7709e89ce51f2e69e69b32cd3c0cdb3a434896ebc67d8bd"
+  version "0.1.8"
+  sha256 "8a780537699832ecc2bdea0a9c64d84293787923f21a1106114c16a21348eb8d"
 
   url "https://github.com/soumyyy/vital/releases/download/v#{version}/Vital.dmg"
   name "Vital"

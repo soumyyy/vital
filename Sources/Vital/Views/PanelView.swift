@@ -159,7 +159,7 @@ struct FloatingPill: View {
     @ObservedObject var model: PanelModel
     @ObservedObject var storage: StorageStore
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
 
     var body: some View {
@@ -184,7 +184,11 @@ struct FloatingPill: View {
             .accessibilityLabel(model.overview ? "Back to apps" : "Overview")
 
             Menu {
-                Toggle("Launch at login", isOn: Binding(get: { launchAtLogin }, set: { setLaunchAtLogin($0) }))
+                if loginStatus == .requiresApproval {
+                    Button("Allow Launch at Login in Settings…") { SMAppService.openSystemSettingsLoginItems() }
+                } else {
+                    Toggle("Launch at login", isOn: Binding(get: { loginStatus == .enabled }, set: setLaunchAtLogin))
+                }
                 Divider()
                 Button("About Vital") { AboutPanel.show() }
                 Button("Update Software…") { AboutPanel.show(checkNow: true) }
@@ -198,18 +202,34 @@ struct FloatingPill: View {
         .foregroundStyle(Color.primary.opacity(0.8))
         .padding(.horizontal, 16).padding(.vertical, 7)
         .modifier(PillBackground(reduceTransparency: reduceTransparency))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            loginStatus = SMAppService.mainApp.status
+        }
         .alert("Launch at login", isPresented: Binding(get: { loginError != nil }, set: { if !$0 { loginError = nil } })) {
             Button("OK", role: .cancel) { loginError = nil }
         } message: { Text(loginError ?? "") }
     }
     private func setLaunchAtLogin(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-        } catch { loginError = "Could not change launch at login. \(error.localizedDescription)" }
-        if on && SMAppService.mainApp.status == .requiresApproval {
+        let service = SMAppService.mainApp
+        loginStatus = service.status
+        if on && loginStatus == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
+            return
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        guard on != (loginStatus == .enabled) else { return }
+
+        var failure: Error?
+        do {
+            if on { try service.register() } else { try service.unregister() }
+        } catch { failure = error }
+
+        // Registration can throw even when macOS has queued the item for approval.
+        loginStatus = service.status
+        if on && loginStatus == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        } else if loginStatus != (on ? .enabled : .notRegistered) {
+            loginError = failure?.localizedDescription ?? "Check Vital in System Settings → General → Login Items."
+        }
     }
 }
 

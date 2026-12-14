@@ -2,6 +2,9 @@
 
 All notable changes. Versions follow the GitHub releases.
 
+## 0.1.8 (2026-12-15)
+- Launch at login now shows when macOS needs your approval and opens Login Items in System Settings. Vital checks that each change took effect and refreshes the menu when you return.
+
 ## 0.1.7 (2026-11-03)
 - Fan control comes back by itself after `brew upgrade` or a reinstall, which used to switch it off.
 - A cleaner app icon: the heartbeat sits straight on the icon, without the inner frosted tile.

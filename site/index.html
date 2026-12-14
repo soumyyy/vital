@@ -9,12 +9,13 @@
 <meta property="og:type" content="website">
 <meta property="og:title" content="Vital: a lean menu bar monitor for your Mac">
 <meta property="og:description" content="What is eating your Mac, and can you stop it? Free and open source.">
-<meta property="og:image" content="https://soumyyy.github.io/vital/social.png">
+<meta property="og:image" content="https://vital.soumyamaheshwari.com/social.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Vital: what is eating your Mac, and can you stop it? Shown next to the Vital panel with CPU, memory, disk and heat.">
-<meta property="og:url" content="https://soumyyy.github.io/vital/">
+<meta property="og:url" content="https://vital.soumyamaheshwari.com/">
 <meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://vital.soumyamaheshwari.com/">
 <link rel="icon" href="favicon.png">
 <link rel="preload" href="fonts/GeistSerif-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -50,6 +51,14 @@
         <h1>What is eating your Mac, and can you stop it?</h1>
         <p class="lede">Vital lives in your menu bar. See which app is behind your CPU, memory, storage and heat, and Quit it safely.</p>
         <div class="cmd hero-cmd"><code id="cmd-hero">npx vital-mac install</code><button type="button" class="copy" data-copy="cmd-hero">Copy</button></div>
+        <button type="button" class="btn agent-copy" data-copy="agent-note">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 3C8.8 10 8 11 1 12.5 8 14 8.8 15 10 22c1.5-7 2.2-8 9-9.5C12.2 11 11.5 10 10 3ZM19 0c-.7 3.5-1.5 4.3-5 5 3.5.7 4.3 1.5 5 5 .7-3.5 1.5-4.3 5-5-3.5-.7-4.3-1.5-5-5Z"/></svg>
+          <span aria-live="polite">Copy prompt for AI agent</span>
+          <svg class="copy-mark" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true">
+            <g><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></g>
+            <path d="m4 12 5 5L20 6"/>
+          </svg>
+        </button>
         <p class="fine">Free and open source. macOS 14 or later, Apple silicon.</p>
       </div>
       <div class="demo-slot">
@@ -145,9 +154,9 @@ Xcode              7 processes   11.4%  1.2 GB  0.2 W
 
       <div class="pair">
         <div class="brief">
-          <h3>Tell your agent</h3>
+          <h3>Paste this into your agent</h3>
           <div class="snippet">
-<pre id="agent-note">Vital is installed. To see what is slow, run <span class="nb">`vital status --json`</span>. For the app responsible, run <span class="nb">`vital apps --by memory -n 5 --json`</span>. Both are read-only.</pre>
+<pre id="agent-note">Install Vital on this Mac using https://vital.soumyamaheshwari.com/setup.txt and verify that the menu bar app and CLI work.</pre>
             <button type="button" class="copy" data-copy="agent-note">Copy</button>
           </div>
           <p class="more"><a href="https://github.com/soumyyy/vital/blob/main/docs/CLI.md">Command line reference</a></p>
@@ -161,6 +170,14 @@ Xcode              7 processes   11.4%  1.2 GB  0.2 W
       <svg class="appicon" viewBox="0 0 64 64" aria-hidden="true"><use href="icons.svg#vital"/></svg>
       <h2 id="install-h">Get Vital</h2>
       <div class="cmd hero-cmd"><code id="cmd-npm">npx vital-mac install</code><button type="button" class="copy" data-copy="cmd-npm">Copy</button></div>
+      <button type="button" class="btn agent-copy" data-copy="agent-note">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 3C8.8 10 8 11 1 12.5 8 14 8.8 15 10 22c1.5-7 2.2-8 9-9.5C12.2 11 11.5 10 10 3ZM19 0c-.7 3.5-1.5 4.3-5 5 3.5.7 4.3 1.5 5 5 .7-3.5 1.5-4.3 5-5-3.5-.7-4.3-1.5-5-5Z"/></svg>
+        <span aria-live="polite">Copy prompt for AI agent</span>
+        <svg class="copy-mark" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true">
+          <g><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></g>
+          <path d="m4 12 5 5L20 6"/>
+        </svg>
+      </button>
     </div>
   </section>
 </main>
@@ -191,13 +208,23 @@ Xcode              7 processes   11.4%  1.2 GB  0.2 W
   tick(); setInterval(tick, 15000);
 })();
 document.querySelectorAll('[data-copy], [data-copy-text]').forEach(function (button) {
-  var label = button.textContent;
-  button.addEventListener('click', function () {
+  var caption = button.querySelector('span') || button;
+  var label = caption.textContent;
+  var reset;
+  button.addEventListener('click', async function () {
     var text = button.dataset.copyText || document.getElementById(button.dataset.copy).textContent;
-    navigator.clipboard.writeText(text).then(function () {
-      button.textContent = 'Copied';
-      setTimeout(function () { button.textContent = label; }, 1600);
-    });
+    try {
+      await navigator.clipboard.writeText(text);
+      clearTimeout(reset);
+      button.classList.add('copied');
+      caption.textContent = button.classList.contains('agent-copy') ? 'Copied! Paste into agent' : 'Copied';
+      reset = setTimeout(function () {
+        caption.textContent = label;
+        button.classList.remove('copied');
+      }, 2400);
+    } catch {
+      window.prompt('Copy this text manually:', text);
+    }
   });
 });
 </script>

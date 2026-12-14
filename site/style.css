@@ -42,7 +42,6 @@ a { color: inherit; text-decoration-color: color-mix(in srgb, currentColor 40%, 
 a:hover { text-decoration-color: currentColor; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 6px; }
 code { font: .88em/1 var(--mono); white-space: nowrap; }
-.nb { white-space: nowrap; }
 .wrap { width: min(1120px, 100% - 48px); margin-inline: auto; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip { position: absolute; left: 12px; top: -60px; z-index: 10; background: var(--desk-ink); color: #16181d; padding: 8px 14px; border-radius: 8px; font-size: 14px; }
@@ -180,7 +179,7 @@ pre .j { color: var(--term-dim); }
 .brief h3 { font-family: var(--display); font-weight: 400; font-size: 28px; line-height: 1.15; letter-spacing: -.01em; margin-bottom: 16px; }
 .snippet { position: relative; border-radius: 14px; background: var(--term); box-shadow: 0 0 0 1px var(--term-line); }
 .snippet pre { white-space: pre-wrap; padding: 20px 92px 22px 22px; font: 15.5px/1.7 var(--sans); color: var(--desk-ink); overflow: visible; max-width: none; }
-.snippet .nb { font: 13.5px/1 var(--mono); color: #cfe0ff; }
+.snippet pre { overflow-wrap: anywhere; }
 .snippet .copy { position: absolute; top: 12px; right: 12px; }
 .more { margin-top: 18px; font-size: 15px; color: var(--desk-muted); }
 .small-print { font-size: 14px; color: var(--desk-muted); margin: 0; }
@@ -235,7 +234,10 @@ footer nav { display: flex; gap: 22px; flex-wrap: wrap; }
   .dock li:nth-child(n+8):not(.on):not(.sep) { display: none; }
   .cmd.hero-cmd { max-width: 100%; }
 }
-@media (max-width: 640px) { .hide-s, .pct { display: none; } .clock { padding-left: 4px; } }
+@media (max-width: 700px) { .hide-s, .pct { display: none; } .clock { padding-left: 4px; } }
+
+@media (max-width: 480px) { .clock { display: none; } }
+@media (max-width: 360px) { .batt { display: none; } .dock li:nth-child(n+6):not(.on):not(.sep) { display: none; } }
 
 @media (prefers-reduced-motion: reduce) {
   .dock li { transition: none; }
@@ -244,7 +246,7 @@ footer nav { display: flex; gap: 22px; flex-wrap: wrap; }
 
 /* ---------- hero command ---------- */
 .hero-cmd { width: min(100%, 440px); justify-self: center; margin: 0; background: rgba(8, 8, 12, .78); box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 18px 50px rgba(0, 0, 0, .35); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
-.hero-cmd code { font-size: 16px; white-space: nowrap; }
+.hero-cmd code { font-size: clamp(12px, 4vw, 16px); }
 
 /* ---------- interactive demo of the panel ---------- */
 .demo-slot { width: 100%; max-width: 392px; justify-self: end; }
@@ -370,6 +372,23 @@ footer nav { justify-content: center; }
 .states-row { margin-top: 48px; gap: 40px; }
 .get { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 28px; }
 .btn { display: inline-flex; align-items: center; padding: 11px 20px; border-radius: 999px; font: 600 15px var(--sans); text-decoration: none; white-space: nowrap; border: 0; cursor: pointer; background: var(--ink); color: #111; }
+.btn.agent-copy {
+  gap: 10px; margin-top: 18px; padding: 0 18px; min-height: 46px;
+  font-size: 14px; letter-spacing: -.015em; background: linear-gradient(#fff, #eceef2);
+  box-shadow: inset 0 0 0 1px #fff, 0 2px 4px #0002, 0 6px 18px #0003;
+}
+.agent-copy span { min-width: 166px; }
+.copy-mark { opacity: .65; }
+.copy-mark > path, .copied .copy-mark g { display: none; }
+.copied .copy-mark > path { display: block; }
+.copied .copy-mark { color: #087a45; opacity: 1; stroke-width: 2.5; }
+.btn.agent-copy:hover { background: white; }
+.btn.agent-copy:hover .copy-mark { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .agent-copy { transition: transform .16s ease; }
+  .agent-copy:hover { transform: translateY(-1px); }
+  .agent-copy:active { transform: scale(.98); }
+}
 .btn:hover { background: #fff; }
 .btn.ghost { background: rgba(255, 255, 255, .08); color: var(--ink); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2); }
 .btn.ghost:hover { background: rgba(255, 255, 255, .14); }

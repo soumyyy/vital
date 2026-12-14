@@ -1,0 +1,25 @@
+Set up Vital, the macOS menu bar monitor from https://github.com/soumyyy/vital.
+
+1. Work on the user's Mac. Check for Apple silicon and macOS 14 or newer.
+   If incompatible or running on a remote machine, stop and explain.
+2. Check /Applications and ~/Applications for Vital.app. If present, verify
+   its bundle ID is dev.soumya.vital and read CFBundleShortVersionString
+   from Contents/Info.plist. Reuse it without overwriting it. For versions
+   older than 0.1.5, suggest Update Software in Vital and skip CLI checks.
+3. For a new install, use one of these methods:
+   - With Homebrew, run:
+     brew tap soumyyy/vital https://github.com/soumyyy/vital
+     brew install --cask soumyyy/vital/vital
+   - Otherwise, if npx is available, run:
+     npx --yes vital-mac install
+   - Otherwise use the signed, notarized Vital.dmg from
+     https://github.com/soumyyy/vital/releases/latest/download/Vital.dmg
+     Mount it, copy Vital.app to /Applications, and eject the image.
+   Stop on verification errors. Never bypass Gatekeeper or disable quarantine.
+4. Open the installed app if it isn't running. Check that the process starts.
+   On 0.1.5 or newer, verify the CLI with:
+   /Applications/Vital.app/Contents/MacOS/Vital status --json
+   Adjust the path for a different installation directory. If the user
+   needs to approve a macOS prompt, tell them what is required.
+5. Report the version, whether the app and CLI worked, and where to find
+   the menu bar icon. Leave optional permissions and fan control unchanged.

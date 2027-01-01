@@ -16,12 +16,24 @@ Any other name works too, but the binary must be started as `vital` (lowercase) 
 
 ```
 vital status [--json]
+vital budget [--json]
+vital ports [--json]
+vital clutter [--stale 7d] [--json]
+vital skill [install [--force] | print]
 vital apps [--by cpu|memory|power|disk] [-n 10] [--processes] [--json]
 vital history [cpu|memory|heat|down|up] [--range 1h] [--json]
 vital help | version
 ```
 
-`status` and `apps` take a live reading, which needs about a second. They work whether or not the menu bar app is running.
+`status`, `budget` and `apps` take a live reading, which needs about a second. They work whether or not the menu bar app is running.
+
+`budget` prints a compact pre-flight headroom summary (RAM pressure, swap, thermals, battery, and `recommendedParallelism`) so coding agents can throttle heavy parallel builds or subagents on low-RAM Macs.
+
+`ports` lists listening local TCP ports for your user with their owning process and working directory, using `libproc` directly.
+
+`clutter` audits rebuildable developer caches and stale Git worktrees (read-only) under consented non-TCC developer roots (`~/Developer`, `~/Projects`, `~/Code`, `~/.claude/worktrees`, etc., configurable in `~/.config/vital/config.json`).
+
+`skill install` writes a lightweight `SKILL.md` into detected coding-agent skill directories (`~/.claude/skills/vital`, `~/.codex/skills/vital`) without overwriting existing files unless `--force` is passed.
 
 `apps` groups every helper process under its app, so "Google Chrome" is one row with its process count. CPU is a share of the whole Mac. `--processes` adds each app's processes (JSON only).
 

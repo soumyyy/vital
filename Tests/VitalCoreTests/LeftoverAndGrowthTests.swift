@@ -134,3 +134,44 @@ private final class StubControl: ProcessControl, @unchecked Sendable {
     #expect(outcome == .gone)
     #expect(stub.signals.map(\.1) == [SIGTERM, SIGCONT])
 }
+
+@Test func opusReviewRegressionsNohupSubstringAndManagedDescendants() {
+    let now = Date()
+    let classifier = LeftoverClassifier()
+
+    // 1. Substring collision: "invite-service" must NOT match "vite".
+    let invite = ProcessRow(key: .init(pid: 800, start: 1), name: "api", path: "/Users/a/dev/invite-service/api",
+                            footprintBytes: 100_000_000, lineage: .init(ppid: 1, pgid: 999, uid: 501, startedAt: now.addingTimeInterval(-900)))
+    #expect(!LeftoverClassifier.isKnownHelper(invite))
+
+    // 2. nohup-style server in its own process group with a live Terminal responsible app must NOT be confirmed.
+    let term = ProcessRow(key: .init(pid: 810, start: 1), name: "Terminal", path: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                          footprintBytes: 100_000_000, lineage: .init(ppid: 1, pgid: 810, uid: 501))
+    let shell = ProcessRow(key: .init(pid: 811, start: 2), name: "zsh", path: "/bin/zsh",
+                           footprintBytes: 10_000_000, lineage: .init(ppid: 810, pgid: 811, uid: 501))
+    let bgServer = ProcessRow(key: .init(pid: 812, start: 3), name: "myserver", path: "/usr/local/bin/myserver",
+                              responsiblePid: 810, footprintBytes: 200_000_000,
+                              lineage: .init(ppid: 811, pgid: 812, uid: 501))
+    _ = classifier.classify(rows: [term, shell, bgServer], now: now, currentUID: 501, selfPid: 1)
+    let bgDetached = ProcessRow(key: bgServer.key, name: bgServer.name, path: bgServer.path,
+                                responsiblePid: 810, footprintBytes: bgServer.footprintBytes,
+                                lineage: .init(ppid: 1, pgid: 812, uid: 501))
+    #expect(classifier.classify(rows: [term, bgDetached], now: now.addingTimeInterval(2), currentUID: 501, selfPid: 1).isEmpty)
+
+    // 3. Managed service (postgres) and GUI .app below an orphaned helper are pruned from members.
+    let parent = ProcessRow(key: .init(pid: 820, start: 1), name: "claude", path: "/usr/local/bin/claude",
+                            lineage: .init(ppid: 1, pgid: 820, uid: 501))
+    let orphan = ProcessRow(key: .init(pid: 821, start: 2), name: "mcp-server-db", path: "/usr/local/bin/mcp-server-db",
+                            footprintBytes: 100_000_000, lineage: .init(ppid: 820, pgid: 820, uid: 501))
+    let pg = ProcessRow(key: .init(pid: 822, start: 3), name: "postgres", path: "/opt/homebrew/bin/postgres",
+                        footprintBytes: 200_000_000, lineage: .init(ppid: 821, pgid: 820, uid: 501))
+    let gui = ProcessRow(key: .init(pid: 823, start: 4), name: "Electron", path: "/Applications/Electron.app/Contents/MacOS/Electron",
+                         footprintBytes: 300_000_000, lineage: .init(ppid: 821, pgid: 820, uid: 501))
+    _ = classifier.classify(rows: [parent, orphan, pg, gui], now: now, currentUID: 501, selfPid: 1)
+    let orphanDetached = ProcessRow(key: orphan.key, name: orphan.name, path: orphan.path,
+                                    footprintBytes: orphan.footprintBytes,
+                                    lineage: .init(ppid: 1, pgid: 820, uid: 501))
+    let found = classifier.classify(rows: [orphanDetached, pg, gui], now: now.addingTimeInterval(2), currentUID: 501, selfPid: 1)
+    #expect(found.count == 1)
+    #expect(found[0].members.map(\.pid) == [821])
+}

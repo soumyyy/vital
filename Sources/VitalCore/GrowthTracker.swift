@@ -64,6 +64,8 @@ public final class GrowthTracker {
         let intervals = points.count - 1
         for i in 1..<points.count where points[i].bytes > points[i - 1].bytes { rising += 1 }
         guard Double(rising) / Double(intervals) >= minRisingFraction else { return nil }
+        // Require the most recent interval to still be rising so flat processes clear promptly.
+        guard points[points.count - 1].bytes > points[points.count - 2].bytes else { return nil }
 
         let perMin = net / (span / 60.0)
         guard perMin >= minBytesPerMinute else { return nil }

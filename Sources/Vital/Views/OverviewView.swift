@@ -19,10 +19,16 @@ struct OverviewView: View {
             LazyVGrid(columns: layout, spacing: 8) {
                 cpuCard(s, series(h.cpu, false))
                 memoryCard(s, series(h.memory, false))
-                diskCard(s, read: series(h.diskRead, true), write: series(h.diskWrite, true))
-                heatCard(s, series(h.heat, false))
+                if model.showAgentsTab {
+                    storageCard(s)
+                    agentsCard(s)
+                } else {
+                    diskCard(s, read: series(h.diskRead, true), write: series(h.diskWrite, true))
+                    heatCard(s, series(h.heat, false))
+                }
             }
-            thinRows(s, down: series(h.down, true), up: series(h.up, true))
+            thinRows(s, heat: series(h.heat, false), read: series(h.diskRead, true), write: series(h.diskWrite, true),
+                     down: series(h.down, true), up: series(h.up, true))
         }
     }
 
@@ -70,21 +76,78 @@ struct OverviewView: View {
         }
     }
 
-    /// Storage, network and battery need one line each.
-    private func thinRows(_ s: Snapshot, down: [Double], up: [Double]) -> some View {
+    private func storageCard(_ s: Snapshot) -> some View {
+        let st = s.storage
+        let level = st.map { Health.storage(usedFraction: $0.usedFraction) } ?? .good
+        let reclaim = model.storage.clutter?.safeBytes ?? 0
+        let captionText: String = {
+            guard let st else { return "" }
+            if reclaim >= 100_000_000 {
+                return "\(Format.bytes(st.availableBytes, base: .decimal)) free · \(Format.bytes(reclaim, base: .decimal)) clear"
+            }
+            return "\(Format.bytes(st.availableBytes, base: .decimal)) free"
+        }()
+        return OverviewCard(title: "Storage", value: st.map { Format.percent($0.usedFraction) } ?? "n/a", level: level,
+                            caption: Text(captionText), captionSpoken: captionText, open: { model.select(.storage) }) {
+            Meter(fraction: st?.usedFraction, level: level).frame(height: 5).padding(.bottom, 4)
+        }
+    }
+
+    private func agentsCard(_ s: Snapshot) -> some View {
+        let count = s.agents.count
+        let left = s.leftovers.count
+        let level: HealthLevel = left > 0 ? .warning : .good
+        let leftBytes = s.leftovers.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+        let captionText = left > 0 ? "\(left) leftover · \(Format.bytes(leftBytes, base: .binary))" : "All trees healthy"
+        return OverviewCard(title: "Agents", value: "\(count) active", level: level,
+                            caption: Text(captionText), captionSpoken: captionText, open: { model.select(.agents) }) {
+            HStack(spacing: 5) {
+                ForEach(0..<min(count, 5), id: \.self) { _ in
+                    Circle().fill(Color.primary.opacity(0.5)).frame(width: 7, height: 7)
+                }
+                ForEach(0..<min(left, 4), id: \.self) { _ in
+                    Circle().fill(Palette.orange).frame(width: 7, height: 7)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.bottom, 4)
+        }
+    }
+
+    /// Secondary vitals: one line each.
+    private func thinRows(_ s: Snapshot, heat: [Double], read: [Double], write: [Double], down: [Double], up: [Double]) -> some View {
         let st = s.storage
         let storageLevel = st.map { Health.storage(usedFraction: $0.usedFraction) } ?? .good
         let top = max(100_000, (down + up).max() ?? 0)
+        let diskTop = max(1_000_000, (read + write).max() ?? 0)
+        let apps = s.groups.filter { !$0.isAggregate }
+        let r = apps.reduce(0) { $0 + $1.diskReadBytesPerSec }, w = apps.reduce(0) { $0 + $1.diskWriteBytesPerSec }
         return VStack(spacing: 0) {
-            ThinRow(title: "Storage", value: st.map { "\(Format.percent($0.usedFraction)) · \(Format.bytes($0.availableBytes, base: .decimal)) free" } ?? "n/a",
-                    level: storageLevel, open: { model.select(.storage) }) {
-                Meter(fraction: st?.usedFraction, level: storageLevel).frame(height: 4)
+            if model.showAgentsTab {
+                let heatLevel = Health.heat(s.thermal.state)
+                let heatText = s.thermal.hottestCelsius.map { "\(Int($0.rounded()))° · \(VitalTiles.word(s.thermal.state))" } ?? VitalTiles.word(s.thermal.state)
+                ThinRow(title: "Heat", value: heatText, level: heatLevel, open: { model.select(.heat) }) {
+                    Sparkline(values: Self.ranged(heat, minSpan: 15), color: lineColor(heatLevel), filled: false, slots: Self.buckets).frame(height: 16)
+                }
+            } else {
+                ThinRow(title: "Storage", value: st.map { "\(Format.percent($0.usedFraction)) · \(Format.bytes($0.availableBytes, base: .decimal)) free" } ?? "n/a",
+                        level: storageLevel, open: { model.select(.storage) }) {
+                    Meter(fraction: st?.usedFraction, level: storageLevel).frame(height: 4)
+                }
             }
             if let n = s.network {
                 ThinRow(title: "Network", value: "↓ \(Format.rate(n.downBytesPerSec)) ↑ \(Format.rate(n.upBytesPerSec))", level: .good, open: nil) {
                     ZStack {
                         Sparkline(values: down.map { $0 / top }, color: Palette.blue, filled: false, slots: Self.buckets)
                         Sparkline(values: up.map { $0 / top }, color: Palette.orange, filled: false, slots: Self.buckets)
+                    }.frame(height: 16)
+                }
+            }
+            if model.showAgentsTab {
+                ThinRow(title: "Disk", value: s.hasProcessData ? Format.rate(r + w) : "…", level: .good, open: { model.select(.storage) }) {
+                    ZStack {
+                        Sparkline(values: read.map { $0 / diskTop }, color: Palette.blue, filled: false, slots: Self.buckets)
+                        Sparkline(values: write.map { $0 / diskTop }, color: Palette.orange, filled: false, slots: Self.buckets)
                     }.frame(height: 16)
                 }
             }

@@ -2,12 +2,16 @@ import AppKit
 import SwiftUI
 import VitalCore
 
-/// The four vital tiles double as the selector for the list below them.
+/// The vital tiles double as the selector for the list below them. `agents` is shown adaptively.
 enum PanelTab: String, CaseIterable, Identifiable {
-    case cpu = "CPU", memory = "Memory", storage = "Storage", heat = "Heat"
+    case cpu = "CPU", memory = "Memory", storage = "Storage", heat = "Heat", agents = "Agents"
     var id: String { rawValue }
-    var kind: VitalKind {
-        switch self { case .cpu: return .cpu; case .memory: return .memory; case .storage: return .storage; case .heat: return .heat }
+    var kind: VitalKind? {
+        switch self {
+        case .cpu: return .cpu; case .memory: return .memory
+        case .storage: return .storage; case .heat: return .heat
+        case .agents: return nil
+        }
     }
     var metric: RankMetric {
         switch self {
@@ -64,28 +68,43 @@ final class PanelModel: ObservableObject {
     @Published var inlineConfirm: InlineConfirmState?
     @Published var inlineConfirmReady = false
     @Published var toast: String?
+    /// Chosen once per panel open so the top tiles never jump mid-session.
+    @Published private(set) var showAgentsTab = false
+    @Published private(set) var pausedEntries: [PauseRegistry.Entry] = []
 
     let icons = NSCache<NSString, NSImage>()
     private let appState: AppState
     private let actions = ProcessActions()
     var storage: StorageStore { appState.storage }
+    var pauseRegistry: PauseRegistry { appState.pauseRegistry }
     var fanController: FanClient { appState.fanController }
     var fanAvailability: FanControlAvailability { appState.fanController.availability }
     private var toastTask: Task<Void, Never>?
     private var armReadyTask: Task<Void, Never>?
+    private var armTimeoutTask: Task<Void, Never>?
     /// Frozen snapshot while an inline confirmation is armed so rows and banners never shift under the cursor.
     private var frozenSnapshot: Snapshot?
+    private var layoutDecided = false
 
     init(appState: AppState) {
         self.appState = appState
         self.snapshot = appState.latest
         self.history = appState.cpuHistory
         self.histories = appState.histories
+        self.pausedEntries = appState.pauseRegistry.all()
+        if appState.latest.hasProcessData {
+            self.showAgentsTab = !appState.latest.agents.isEmpty || !appState.latest.leftovers.isEmpty
+            self.layoutDecided = true
+        }
         appState.onSnapshot = { [weak self] snap in
             guard let self else { return }
             if self.inlineConfirm != nil { return }     // keep UI frozen while armed
             self.snapshot = snap
             self.history = appState.cpuHistory
+            if !self.layoutDecided && snap.hasProcessData {
+                self.showAgentsTab = !snap.agents.isEmpty || !snap.leftovers.isEmpty
+                self.layoutDecided = true
+            }
             if self.overview { self.histories = appState.histories }       // only the Overview page graphs them
         }
     }
@@ -96,6 +115,7 @@ final class PanelModel: ObservableObject {
         fanController.panelClosed()
         toastTask?.cancel()
         armReadyTask?.cancel()
+        armTimeoutTask?.cancel()
     }
 
     // MARK: derived
@@ -103,7 +123,13 @@ final class PanelModel: ObservableObject {
     var headline: Headline { Health.headline(snapshot) }
 
     /// What is wrong with the selected vital, shown at the top of its own view. Nil when it is fine.
-    var status: Headline? { Health.status(tab.kind, snapshot) }
+    var status: Headline? { tab.kind.flatMap { Health.status($0, snapshot) } }
+
+    var visibleTabs: [PanelTab] {
+        showAgentsTab ? [.cpu, .memory, .storage, .heat, .agents] : [.cpu, .memory, .storage, .heat]
+    }
+
+    var agents: [AgentTree] { snapshot.agents }
 
     var ranked: [AppGroup] { Ranking.sorted(snapshot.groups, by: tab.metric) }
 
@@ -175,6 +201,7 @@ final class PanelModel: ObservableObject {
 
     func armConfirm(_ state: InlineConfirmState) {
         armReadyTask?.cancel()
+        armTimeoutTask?.cancel()
         frozenSnapshot = snapshot
         inlineConfirmReady = false
         inlineConfirm = state
@@ -183,15 +210,77 @@ final class PanelModel: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             if !Task.isCancelled { self?.inlineConfirmReady = true }
         }
+        armTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if !Task.isCancelled { self?.cancelConfirm() }
+        }
     }
 
     func cancelConfirm() {
         armReadyTask?.cancel()
+        armTimeoutTask?.cancel()
         inlineConfirm = nil
         inlineConfirmReady = false
         if frozenSnapshot != nil {
             frozenSnapshot = nil
             snapshot = appState.latest
+        }
+    }
+
+    func pauseWorker(_ row: ProcessRow) {
+        let outcome = actions.pause(row, registry: pauseRegistry)
+        pausedEntries = pauseRegistry.all()
+        if outcome == .gone { show(toast: "Paused \(row.name) (SIGSTOP).") }
+        else { show(toast: Self.message(for: outcome, name: row.name, forced: false)) }
+    }
+
+    func resumeWorker(_ key: ProcessKey, name: String) {
+        _ = actions.resume(key, registry: pauseRegistry)
+        pausedEntries = pauseRegistry.all()
+        show(toast: "Resumed \(name).")
+    }
+
+    func stopAgentTree(_ tree: AgentTree) {
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = await actions.quitTree(tree.members, force: false)
+            show(toast: Self.message(for: outcome, name: tree.name, forced: false))
+        }
+    }
+
+    func cleanClutterItems(_ items: [ClutterItem]) {
+        let safe = items.filter { $0.safety == .safe }
+        guard !safe.isEmpty else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var trashedBytes: UInt64 = 0
+            var removedBytes: UInt64 = 0
+            var skipped = 0
+            for item in safe {
+                let outcome = item.category == .worktree
+                    ? ClutterActions.removeWorktree(item)
+                    : ClutterActions.trashCache(item)
+                switch outcome {
+                case .trashed(let b): trashedBytes += b
+                case .removedViaGit(let b): removedBytes += b
+                default: skipped += 1
+                }
+            }
+            let finalTrashed = trashedBytes
+            let finalRemoved = removedBytes
+            let finalSkipped = skipped
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var parts: [String] = []
+                if finalRemoved > 0 {
+                    parts.append("Removed worktrees via Git (up to \(Format.bytes(finalRemoved, base: .decimal))).")
+                }
+                if finalTrashed > 0 {
+                    parts.append("Moved up to \(Format.bytes(finalTrashed, base: .decimal)) to Trash (empty Trash to reclaim space).")
+                }
+                if finalSkipped > 0 { parts.append("\(finalSkipped) skipped (in use or changed).") }
+                if !parts.isEmpty { self.show(toast: parts.joined(separator: " ")) }
+                self.storage.rescanClutter(busy: self.snapshot.band != .calm)
+            }
         }
     }
 

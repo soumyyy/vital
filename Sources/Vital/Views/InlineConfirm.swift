@@ -54,6 +54,7 @@ struct InlineActionButton: View {
                     .opacity(model.inlineConfirmReady ? 1 : 0.55)
                     .anchorPreference(key: ConfirmAnchorKey.self, value: .bounds) { [id: $0] }
                     .accessibilityLabel("\(confirmLabel). \(title) \(detail)")
+                    .onDisappear { if isArmed { model.cancelConfirm() } }
             } else {
                 Button(label) {
                     model.armConfirm(InlineConfirmState(

@@ -81,16 +81,22 @@ public final class LeftoverClassifier {
             guard !Self.isManagedService(row) else { continue }
             guard !launchdJobPIDs.contains(row.pid) else { continue }
 
-            // Exclude processes belonging to a running `.app` bundle.
-            if let b = Grouping.bundlePath(of: row.path), liveAppBundles.contains(b) { continue }
+            // Exclude helpers inside a `.app` bundle if another process from that same `.app` is still running.
+            if let b = Grouping.bundlePath(of: row.path) {
+                let siblingRunning = rows.contains { $0.key != row.key && Grouping.bundlePath(of: $0.path) == b }
+                if siblingRunning { continue }
+            }
 
             let helper = Self.isKnownHelper(row)
+            let groupLeaderDead = lin.pgid != row.pid && tree.byPid[lin.pgid] == nil
+            let ownerAlive = row.responsiblePid.map { $0 > 1 && tree.byPid[$0] != nil } ?? false
 
-            // Tier 1: Confirmed — Vital observed its non-PID-1 parent exit and it detached to PID 1.
-            if lin.ppid == 1, let formerOwner = confirmedDetached[row.key] {
+            // Tier 1: Confirmed — Vital observed its non-PID-1 parent exit AND corroborating evidence
+            // (known helper OR dead process group leader) AND no live responsible app (rules out nohup/disown).
+            if lin.ppid == 1, let formerOwner = confirmedDetached[row.key], !ownerAlive, (helper || groupLeaderDead) {
                 var reasons: [LeftoverReason] = [.parentExitObserved]
                 if helper { reasons.append(.knownHelper) }
-                if lin.pgid != row.pid && tree.byPid[lin.pgid] == nil { reasons.append(.groupLeaderGone) }
+                if groupLeaderDead { reasons.append(.groupLeaderGone) }
                 candidates.append((row, .confirmed, reasons, formerOwner))
                 continue
             }
@@ -98,9 +104,8 @@ public final class LeftoverClassifier {
             // Tier 2: Likely — strict multi-signal heuristic (never ppid == 1 alone).
             guard lin.ppid == 1 else { continue }
             guard helper else { continue }
-            guard lin.pgid != row.pid, tree.byPid[lin.pgid] == nil else { continue }
-            // If responsiblePid points to a still-running process, its owner is alive.
-            if let resp = row.responsiblePid, resp > 1, tree.byPid[resp] != nil { continue }
+            guard groupLeaderDead else { continue }
+            guard !ownerAlive else { continue }
             guard let startedAt = lin.startedAt, now.timeIntervalSince(startedAt) >= Self.minLikelyAgeSeconds else { continue }
             guard row.footprintBytes >= Self.minLikelyFootprintBytes else { continue }
 
@@ -109,7 +114,7 @@ public final class LeftoverClassifier {
             candidates.append((row, .likely, reasons, nil))
         }
 
-        // Step 2: Expand each root into its full subtree, avoiding nested duplicate roots.
+        // Step 2: Expand each root into its full subtree, pruning managed services and GUI `.app` subtrees.
         let candidatePids = Set(candidates.map(\.row.pid))
         var claimedKeys = Set<ProcessKey>()
         var trees: [LeftoverTree] = []
@@ -122,7 +127,6 @@ public final class LeftoverClassifier {
 
         for cand in ordered {
             if claimedKeys.contains(cand.row.key) { continue }
-            // Skip if an ancestor is also a candidate root.
             var ancestor = cand.row.lineage?.ppid ?? 0
             var hasCandidateAncestor = false
             var depth = 0
@@ -133,7 +137,7 @@ public final class LeftoverClassifier {
             }
             if hasCandidateAncestor { continue }
 
-            let members = tree.subtree(rootPid: cand.row.pid).filter { !claimedKeys.contains($0.key) }
+            let members = Self.safeSubtree(root: cand.row, tree: tree, claimed: claimedKeys, selfPid: selfPid)
             guard !members.isEmpty else { continue }
             for m in members { claimedKeys.insert(m.key) }
 
@@ -157,10 +161,39 @@ public final class LeftoverClassifier {
         return trees.sorted { $0.footprintBytes > $1.footprintBytes }
     }
 
+    /// Expands descendants while pruning managed services, protected processes, and GUI `.app` subtrees
+    /// so quitting a leftover helper can never collateral-kill a database or desktop app below it.
+    private static func safeSubtree(root: ProcessRow, tree: ProcessTree, claimed: Set<ProcessKey>, selfPid: Int32) -> [ProcessRow] {
+        var out: [ProcessRow] = [root]
+        var visited: Set<Int32> = [root.pid]
+        var frontier: [(pid: Int32, depth: Int)] = [(root.pid, 0)]
+        while !frontier.isEmpty {
+            let (pid, depth) = frontier.removeFirst()
+            guard depth < 32, let kids = tree.childrenByPid[pid] else { continue }
+            for kid in kids where !visited.contains(kid.pid) && !claimed.contains(kid.key) {
+                visited.insert(kid.pid)
+                if Protection.isProtected(pid: kid.pid, name: kid.name, selfPid: selfPid) { continue }
+                if isManagedService(kid) { continue }
+                if Grouping.bundlePath(of: kid.path) != nil { continue }
+                out.append(kid)
+                frontier.append((kid.pid, depth + 1))
+            }
+        }
+        return out
+    }
+
+    /// Matches whole executable name or whole path components (never arbitrary substrings like "invite" -> "vite").
     public static func isKnownHelper(_ row: ProcessRow) -> Bool {
-        let lowerName = row.name.lowercased()
-        let lowerPath = row.path.lowercased()
-        return knownHelperMarkers.contains { lowerName.contains($0) || lowerPath.contains($0) }
+        let execName = row.name.lowercased()
+        let components = row.path.lowercased().split(separator: "/").map(String.init)
+        return knownHelperMarkers.contains { marker in
+            if execName == marker || execName.hasPrefix(marker + "-") || execName.hasPrefix(marker + "_") || execName.hasSuffix("-" + marker) {
+                return true
+            }
+            return components.contains { comp in
+                comp == marker || comp.hasPrefix(marker + "-") || comp.hasPrefix(marker + "_") || comp.hasSuffix("-" + marker)
+            }
+        }
     }
 
     public static func isManagedService(_ row: ProcessRow) -> Bool {

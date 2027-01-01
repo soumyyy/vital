@@ -109,3 +109,28 @@ import Testing
     #expect(parsed[1].path == "/tmp/wt1")
     #expect(parsed[1].locked == true)
 }
+
+@Test func clutterActionsRefusesModelCacheAndActivePathAndTrashesSafeCache() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vital-clean-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let buildDir = tmp.appendingPathComponent(".build")
+    try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+    try Data(repeating: 5, count: 4096).write(to: buildDir.appendingPathComponent("a.o"))
+
+    // Model cache must be refused.
+    let modelItem = ClutterItem(id: "m", name: "HF", path: buildDir.path, category: .modelCache,
+                                safety: .manual, rebuildCost: .largeModelCache, estimatedBytes: 4096, detail: "manual")
+    if case .unsafe = ClutterActions.trashCache(modelItem, activeCWDs: []) {} else {
+        Issue.record("Expected .unsafe for model cache")
+    }
+
+    // Active CWD must be refused with .inUse.
+    let safeItem = ClutterItem(id: "b", name: "repo / .build", path: buildDir.path, category: .projectBuild,
+                               safety: .safe, rebuildCost: .localRebuild, estimatedBytes: 4096, detail: "10d", repoRoot: tmp.path)
+    #expect(ClutterActions.trashCache(safeItem, activeCWDs: [tmp.path]) == .inUse)
+
+    // Safe inactive cache moves to Trash cleanly.
+    let outcome = ClutterActions.trashCache(safeItem, activeCWDs: [])
+    #expect(outcome == .trashed(bytes: 4096))
+    #expect(!FileManager.default.fileExists(atPath: buildDir.path))
+}

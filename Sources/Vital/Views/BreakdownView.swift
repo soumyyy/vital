@@ -27,6 +27,8 @@ struct BreakdownView: View {
     var body: some View {
         if model.tab == .storage {
             StorageBreakdownView(model: model)
+        } else if model.tab == .agents {
+            AgentsBreakdownView(model: model)
         } else if !model.snapshot.hasProcessData {
             // Same height as the list it stands in for, so the panel does not jump when apps arrive.
             VStack(alignment: .leading, spacing: 6) {
@@ -51,7 +53,10 @@ struct BreakdownView: View {
                     }
                     ForEach(groups) { g in GroupRow(model: model, group: g) }
                     if apps.count > Self.shortCount {
-                        Button(model.showAll ? "Show fewer" : "Show more") { model.showAll.toggle() }
+                        Button(model.showAll ? "Show fewer" : "Show more") {
+                            model.cancelConfirm()
+                            model.showAll.toggle()
+                        }
                             .buttonStyle(.plain).focusEffectDisabled()
                             .font(Typo.small).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -125,7 +130,7 @@ struct GroupRow: View {
         case .cpu: return approx + Format.cpuShare(cores: group.cpuCores, coreCount: coreCount)
         case .memory: return approx + Format.bytes(group.footprintBytes, base: .binary)
         case .heat: return group.watts.map { String(format: "%.1f W", $0) } ?? "n/a"
-        case .storage: return ""
+        case .storage, .agents: return ""
         }
     }
 
@@ -165,7 +170,7 @@ struct GroupRow: View {
                 .help("\(Format.ofOneCore(k.cpuCores)), as Activity Monitor shows it")
         case .memory: Text(Format.bytes(k.footprintBytes, base: .binary)).monospacedDigit()
         case .heat: Text(k.watts.map { String(format: "%.1f W", $0) } ?? "n/a").monospacedDigit()
-        case .storage: EmptyView()
+        case .storage, .agents: EmptyView()
         }
     }
 
@@ -176,30 +181,165 @@ struct GroupRow: View {
             Label("Protected: Vital will not quit this", systemImage: "lock.fill")
         } else {
             let countNote = PendingAction.processCount(group.processes.count).map { "\($0) will close. " } ?? ""
+            let quitArmed = model.inlineConfirm?.id == "quit:\(group.id)"
+            let forceArmed = model.inlineConfirm?.id == "force:\(group.id)"
             HStack(spacing: 8) {
                 Spacer()
-                if model.inlineConfirm?.id != "force:\(group.id)" {
-                    InlineActionButton(
-                        model: model,
-                        id: "quit:\(group.id)",
-                        label: "Quit",
-                        confirmLabel: "Confirm Quit",
-                        title: "Quit \(group.name)?",
-                        detail: countNote + "The app can ask you to save first.",
-                        destructive: false
-                    ) { model.quitGroup(group, force: false) }
+                InlineActionButton(
+                    model: model,
+                    id: "quit:\(group.id)",
+                    label: "Quit",
+                    confirmLabel: "Confirm",
+                    title: "Quit \(group.name)?",
+                    detail: countNote + "The app can ask you to save first.",
+                    destructive: false
+                ) { model.quitGroup(group, force: false) }
+                .opacity(forceArmed ? 0 : 1)
+                .disabled(forceArmed)
+
+                InlineActionButton(
+                    model: model,
+                    id: "force:\(group.id)",
+                    label: "Force Quit",
+                    confirmLabel: "Confirm Force",
+                    title: "Force Quit \(group.name)?",
+                    detail: countNote + "Unsaved work will be lost.",
+                    destructive: true
+                ) { model.quitGroup(group, force: true) }
+                .opacity(quitArmed ? 0 : 1)
+                .disabled(quitArmed)
+            }
+        }
+    }
+}
+
+/// Active coding agents, local AI runtimes, standalone MCP servers, and any Vital-paused workers.
+struct AgentsBreakdownView: View {
+    @ObservedObject var model: PanelModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !model.pausedEntries.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Paused by Vital").font(Typo.smallBold).foregroundStyle(Palette.orange)
+                    ForEach(model.pausedEntries) { entry in
+                        HStack {
+                            Text(entry.name).font(Typo.small)
+                            Spacer()
+                            Button("Resume") { model.resumeWorker(entry.key, name: entry.name) }
+                                .buttonStyle(PillButton())
+                        }
+                    }
                 }
-                if model.inlineConfirm?.id != "quit:\(group.id)" {
-                    InlineActionButton(
-                        model: model,
-                        id: "force:\(group.id)",
-                        label: "Force Quit",
-                        confirmLabel: "Confirm Force",
-                        title: "Force Quit \(group.name)?",
-                        detail: countNote + "Unsaved work will be lost.",
-                        destructive: true
-                    ) { model.quitGroup(group, force: true) }
+                .card()
+            }
+
+            SectionLabel(title: "Agents & local AI") {
+                Text("\(model.agents.count) active" + (model.leftovers.isEmpty ? "" : " · \(model.leftovers.count) leftover"))
+            }
+
+            VStack(spacing: 0) {
+                if model.agents.isEmpty && model.leftovers.isEmpty {
+                    Text("No active coding agents or local AI runtimes detected.")
+                        .font(Typo.small).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                 }
+                ForEach(model.agents) { tree in AgentTreeRow(model: model, tree: tree) }
+                if !model.leftovers.isEmpty {
+                    if !model.agents.isEmpty { Divider().opacity(0.35).padding(.vertical, 3) }
+                    LeftoversRow(model: model, trees: model.leftovers)
+                }
+            }
+            .card()
+        }
+    }
+}
+
+struct AgentTreeRow: View {
+    @ObservedObject var model: PanelModel
+    let tree: AgentTree
+
+    private var rowID: String { "agent:\(tree.root.pid):\(tree.root.start)" }
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+
+    private var metaText: String {
+        var parts: [String] = []
+        if let repo = tree.repoName { parts.append(repo) }
+        if !tree.ports.isEmpty { parts.append(tree.ports.prefix(2).map { ":\($0)" }.joined(separator: " ")) }
+        if parts.isEmpty && tree.members.count > 1 { parts.append("\(tree.members.count) procs") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: tree.kind == .localAI ? "cpu" : (tree.kind == .mcpServer ? "plug" : "sparkles"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tree.kind == .localAI ? Palette.blue : Color.primary.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.08)))
+                    HStack(spacing: 6) {
+                        Text(tree.name).font(Typo.mediumBold).lineLimit(1)
+                        if !metaText.isEmpty {
+                            Text(metaText).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text(Format.bytes(tree.footprintBytes, base: .binary)).font(Typo.medium).monospacedDigit()
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(tree.members.prefix(6)) { m in
+                        HStack(spacing: 6) {
+                            Text(m.name).lineLimit(1).foregroundStyle(.primary)
+                            if m.cpuCores >= 0.25 {
+                                Text("\(Int((m.cpuCores * 100).rounded()))%").font(.system(size: 10)).foregroundStyle(.tertiary)
+                            }
+                            Spacer(minLength: 4)
+                            Text(Format.bytes(m.footprintBytes, base: .binary)).monospacedDigit()
+                            if m.cpuCores >= 0.25 && Grouping.bundlePath(of: m.path) == nil && !Protection.isProtected(pid: m.pid, name: m.name) {
+                                if model.pauseRegistry.contains(m.key) {
+                                    Button("Resume") { model.resumeWorker(m.key, name: m.name) }.buttonStyle(PillButton())
+                                } else {
+                                    Button("Pause") { model.pauseWorker(m) }.buttonStyle(PillButton())
+                                }
+                            }
+                        }
+                    }
+                    if tree.isKeepingAwake {
+                        Label("Keeping your Mac awake", systemImage: "moon.zzz.fill").foregroundStyle(Palette.orange)
+                    }
+                    if !tree.isProtected {
+                        HStack {
+                            Spacer()
+                            InlineActionButton(
+                                model: model,
+                                id: "stopAgent:\(rowID)",
+                                label: "Stop tree",
+                                confirmLabel: "Confirm Stop",
+                                title: "Stop \(tree.name) tree?",
+                                detail: "Stops \(tree.members.count) process\(tree.members.count == 1 ? "" : "es") using \(Format.bytes(tree.footprintBytes, base: .binary)).",
+                                destructive: true,
+                                translucent: true
+                            ) { model.stopAgentTree(tree) }
+                        }
+                        .padding(.top, 3)
+                    }
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 30).padding(.bottom, 8)
             }
         }
     }
@@ -215,6 +355,8 @@ struct LeftoversRow: View {
     private var totalBytes: UInt64 { trees.reduce(0) { $0 + $1.footprintBytes } }
     private var confirmed: [LeftoverTree] { trees.filter { $0.confidence == .confirmed && !$0.isProtected } }
 
+    private var totalProcessCount: Int { trees.reduce(0) { $0 + $1.members.count } }
+
     var body: some View {
         VStack(spacing: 0) {
             Button {
@@ -229,7 +371,7 @@ struct LeftoversRow: View {
                         .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.orange.opacity(0.16)))
                     HStack(spacing: 6) {
                         Text("Leftover background").font(Typo.mediumBold).lineLimit(1)
-                        Text("\(trees.count) \(trees.count == 1 ? "process" : "processes")")
+                        Text("\(totalProcessCount) \(totalProcessCount == 1 ? "process" : "processes")")
                             .font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
                     }
                     Spacer(minLength: 4)
@@ -468,6 +610,25 @@ struct ClutterCategoryRow: View {
                             }
                             .buttonStyle(.plain).help("Reveal in Finder")
                         }
+                    }
+                    let safeItems = items.filter { $0.safety == .safe }
+                    if !safeItems.isEmpty && category != .modelCache {
+                        let safeBytes = safeItems.reduce(UInt64(0)) { $0 + $1.estimatedBytes }
+                        let isWT = category == .worktree
+                        HStack {
+                            Spacer()
+                            InlineActionButton(
+                                model: model,
+                                id: "clean:\(category.rawValue)",
+                                label: isWT ? "Remove \(safeItems.count) via Git" : "Move to Trash",
+                                confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
+                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(Format.bytes(safeBytes, base: .decimal)) to Trash?",
+                                detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
+                                destructive: true,
+                                translucent: true
+                            ) { model.cleanClutterItems(safeItems) }
+                        }
+                        .padding(.top, 3)
                     }
                 }
                 .font(Typo.small).foregroundStyle(.secondary)

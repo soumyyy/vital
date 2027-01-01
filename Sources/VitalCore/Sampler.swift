@@ -167,6 +167,7 @@ public final class Sampler {
 
         var groups: [AppGroup] = []
         var leftovers: [LeftoverTree] = []
+        var agents: [AgentTree] = []
         var unresponsive = Set<Int32>()
         var hasProcessData = false
         if open {
@@ -186,8 +187,10 @@ public final class Sampler {
             if hasProcessData {
                 leftovers = leftoverClassifier.classify(rows: sample.rows, now: started)
                 let leftoverKeys = Set(leftovers.flatMap { $0.members.map(\.key) })
+                agents = AgentDetector.detect(rows: sample.rows, excluding: leftoverKeys, sleepBlockers: lastBlockers?.blocks ?? [:])
                 let sysCores = cpuReading.map { $0.total * Double($0.perCore.count) }
-                groups = Grouping.group(sample.rows, systemCPUCores: sysCores, memoryUsedBytes: memory?.usedBytes, excluding: leftoverKeys)
+                // Keep all processes in `groups` so CPU and Heat tabs never lose visibility of leftover hogs.
+                groups = Grouping.group(sample.rows, systemCPUCores: sysCores, memoryUsedBytes: memory?.usedBytes)
                 if lastUnresponsive == nil || started.timeIntervalSince(lastUnresponsive!.time) >= SamplerPolicy.unresponsiveCheckInterval {
                     var found = Set<Int32>()
                     for g in groups where g.bundlePath != nil {
@@ -224,7 +227,7 @@ public final class Sampler {
                             groups: groups, unresponsivePIDs: unresponsive, swapGrowthBytesPerSec: swapGrowth,
                             band: band, hasProcessData: hasProcessData,
                             network: network, battery: battery, sleepBlockers: blockers,
-                            pageInBytesPerSec: pageIn, leftovers: leftovers)
+                            pageInBytesPerSec: pageIn, leftovers: leftovers, agents: agents)
         lock.lock(); _latest = snap; lock.unlock()
         onSnapshot(snap)
 

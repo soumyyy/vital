@@ -1,0 +1,113 @@
+import Foundation
+import Darwin
+
+/// Persists only processes that Vital itself paused (`SIGSTOP`), keyed by `ProcessKey(pid, start)`,
+/// so Vital can safely resume them on normal quit or recover after an unexpected crash.
+public final class PauseRegistry {
+    public struct Entry: Codable, Equatable, Sendable, Identifiable {
+        public var key: ProcessKey
+        public var name: String
+        public var pausedAt: Date
+        public var id: ProcessKey { key }
+        public init(key: ProcessKey, name: String, pausedAt: Date = Date()) {
+            self.key = key; self.name = name; self.pausedAt = pausedAt
+        }
+    }
+
+    private let url: URL
+    private let lock = NSLock()
+    private var entries: [ProcessKey: Entry] = [:]
+
+    public static var defaultURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Vital/paused-processes.json")
+    }
+
+    public init(url: URL = PauseRegistry.defaultURL) {
+        self.url = url
+        load()
+    }
+
+    public func all() -> [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(entries.values).sorted { $0.pausedAt < $1.pausedAt }
+    }
+
+    public func contains(_ key: ProcessKey) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key] != nil
+    }
+
+    public func record(key: ProcessKey, name: String, at now: Date = Date()) {
+        lock.lock()
+        entries[key] = Entry(key: key, name: name, pausedAt: now)
+        let snapshot = Array(entries.values)
+        lock.unlock()
+        save(snapshot)
+    }
+
+    public func remove(_ key: ProcessKey) {
+        lock.lock()
+        entries.removeValue(forKey: key)
+        let snapshot = Array(entries.values)
+        lock.unlock()
+        save(snapshot)
+    }
+
+    /// Resumes every live process still matching its exact `ProcessKey` and clears the registry.
+    @discardableResult
+    public func resumeAll(control: ProcessControl = SystemProcessControl()) -> Int {
+        let list = all()
+        var resumed = 0
+        for e in list {
+            if control.isAlive(e.key) {
+                if control.signal(e.key.pid, SIGCONT) == 0 { resumed += 1 }
+            }
+            remove(e.key)
+        }
+        return resumed
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([Entry].self, from: data) else { return }
+        lock.lock()
+        entries = Dictionary(uniqueKeysWithValues: list.map { ($0.key, $0) })
+        lock.unlock()
+    }
+
+    private func save(_ list: [Entry]) {
+        let fm = FileManager.default
+        if list.isEmpty {
+            try? fm.removeItem(at: url)
+            return
+        }
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+public extension ProcessActions {
+    /// Pauses a single non-protected worker process (`SIGSTOP`) and records ownership in `PauseRegistry`.
+    func pause(_ row: ProcessRow, registry: PauseRegistry) -> ActionOutcome {
+        guard !Protection.isProtected(pid: row.pid, name: row.name) else { return .protected }
+        guard SystemProcessControl().isAlive(row.key) else { return .gone }
+        let rc = kill(row.pid, SIGSTOP)
+        if rc != 0 { return errno == EPERM ? .denied : .gone }
+        registry.record(key: row.key, name: row.name)
+        return .gone
+    }
+
+    /// Resumes a Vital-paused process (`SIGCONT`) only if its exact `ProcessKey` is still alive.
+    func resume(_ key: ProcessKey, registry: PauseRegistry) -> ActionOutcome {
+        guard registry.contains(key) else { return .gone }
+        defer { registry.remove(key) }
+        guard SystemProcessControl().isAlive(key) else { return .gone }
+        let rc = kill(key.pid, SIGCONT)
+        if rc != 0 { return errno == EPERM ? .denied : .gone }
+        return .gone
+    }
+}

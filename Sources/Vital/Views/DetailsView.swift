@@ -26,6 +26,13 @@ struct DetailsSection: View {
                 case .memory: MemoryDetails(snapshot: model.snapshot)
                 case .storage: StorageDetails(model: model, store: model.storage)
                 case .heat: HeatDetails(model: model)
+                case .agents:
+                    VStack(alignment: .leading, spacing: 2) {
+                        DetailRow(label: "Active trees", value: "\(model.agents.count)")
+                        DetailRow(label: "Leftover trees", value: "\(model.leftovers.count)")
+                        DetailRow(label: "Paused by Vital", value: "\(model.pausedEntries.count)")
+                    }
+                    .card()
                 }
             }
         }

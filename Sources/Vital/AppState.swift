@@ -7,6 +7,7 @@ final class AppState {
     private(set) var sampler: Sampler!
     let fanController = FanClient()
     let storage = StorageStore()          // storage breakdown cache: survives panel close
+    let pauseRegistry = PauseRegistry()   // tracks Vital-owned SIGSTOP pauses for crash/exit recovery
     private(set) var latest = Snapshot.empty
     private(set) var cpuHistory: [Double] = []
     private(set) var histories = Histories()

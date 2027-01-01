@@ -39,12 +39,16 @@ public final class PauseRegistry {
         return entries[key] != nil
     }
 
-    public func record(key: ProcessKey, name: String, at now: Date = Date()) {
+    @discardableResult
+    public func record(key: ProcessKey, name: String, at now: Date = Date()) -> Bool {
         lock.lock()
+        let prev = entries
         entries[key] = Entry(key: key, name: name, pausedAt: now)
         let snapshot = Array(entries.values)
         lock.unlock()
-        save(snapshot)
+        if save(snapshot) { return true }
+        lock.lock(); entries = prev; lock.unlock()
+        return false
     }
 
     public func remove(_ key: ProcessKey) {
@@ -52,7 +56,7 @@ public final class PauseRegistry {
         entries.removeValue(forKey: key)
         let snapshot = Array(entries.values)
         lock.unlock()
-        save(snapshot)
+        _ = save(snapshot)
     }
 
     /// Resumes every live process still matching its exact `ProcessKey` and clears the registry.
@@ -77,27 +81,37 @@ public final class PauseRegistry {
         lock.unlock()
     }
 
-    private func save(_ list: [Entry]) {
+    @discardableResult
+    private func save(_ list: [Entry]) -> Bool {
         let fm = FileManager.default
         if list.isEmpty {
             try? fm.removeItem(at: url)
-            return
+            return true
         }
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: url, options: .atomic)
+        do {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(list)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 }
 
 public extension ProcessActions {
-    /// Pauses a single non-protected worker process (`SIGSTOP`) and records ownership in `PauseRegistry`.
+    /// Pauses a single non-protected worker process (`SIGSTOP`). Persists ownership BEFORE signaling
+    /// and rolls back if the signal fails, so a crash can never leave an untracked frozen process.
     func pause(_ row: ProcessRow, registry: PauseRegistry) -> ActionOutcome {
         guard !Protection.isProtected(pid: row.pid, name: row.name) else { return .protected }
         guard SystemProcessControl().isAlive(row.key) else { return .gone }
+        guard registry.record(key: row.key, name: row.name) else { return .denied }
         let rc = kill(row.pid, SIGSTOP)
-        if rc != 0 { return errno == EPERM ? .denied : .gone }
-        registry.record(key: row.key, name: row.name)
+        if rc != 0 {
+            let err = errno
+            registry.remove(row.key)
+            return err == EPERM ? .denied : .gone
+        }
         return .gone
     }
 

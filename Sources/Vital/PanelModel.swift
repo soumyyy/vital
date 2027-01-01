@@ -92,9 +92,9 @@ final class PanelModel: ObservableObject {
         self.history = appState.cpuHistory
         self.histories = appState.histories
         self.pausedEntries = appState.pauseRegistry.all()
-        if appState.latest.hasProcessData {
-            self.showAgentsTab = !appState.latest.agents.isEmpty || !appState.latest.leftovers.isEmpty
-            self.layoutDecided = true
+        if appState.latest.hasProcessData || !self.pausedEntries.isEmpty {
+            self.showAgentsTab = !appState.latest.agents.isEmpty || !appState.latest.leftovers.isEmpty || !self.pausedEntries.isEmpty
+            self.layoutDecided = appState.latest.hasProcessData || self.showAgentsTab
         }
         appState.onSnapshot = { [weak self] snap in
             guard let self else { return }
@@ -102,7 +102,7 @@ final class PanelModel: ObservableObject {
             self.snapshot = snap
             self.history = appState.cpuHistory
             if !self.layoutDecided && snap.hasProcessData {
-                self.showAgentsTab = !snap.agents.isEmpty || !snap.leftovers.isEmpty
+                self.showAgentsTab = !snap.agents.isEmpty || !snap.leftovers.isEmpty || !self.pausedEntries.isEmpty
                 self.layoutDecided = true
             }
             if self.overview { self.histories = appState.histories }       // only the Overview page graphs them
@@ -241,9 +241,13 @@ final class PanelModel: ObservableObject {
     }
 
     func stopAgentTree(_ tree: AgentTree) {
+        let isGUIApp = tree.members.first.flatMap { Grouping.bundlePath(of: $0.path) } != nil
         Task { [weak self] in
             guard let self else { return }
-            let outcome = await actions.quitTree(tree.members, force: false)
+            // Use gracefulQuit for `.app` roots (Cursor, T3 Code, LM Studio) so macOS can prompt to save.
+            let outcome = isGUIApp
+                ? await actions.quit(tree.members)
+                : await actions.quitTree(tree.members, force: false)
             show(toast: Self.message(for: outcome, name: tree.name, forced: false))
         }
     }

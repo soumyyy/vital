@@ -13,6 +13,7 @@ import Testing
     try Data("// Package".utf8).write(to: swiftRepo.appendingPathComponent("Package.swift"))
     try Data(repeating: 1, count: 64_000).write(to: swiftRepo.appendingPathComponent(".build/blob"))
     let oldDate = Date().addingTimeInterval(-14 * 86_400)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: swiftRepo.appendingPathComponent(".build/blob").path)
     try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: swiftRepo.appendingPathComponent(".build").path)
 
     // 2. Folder named `target` WITHOUT Cargo.toml -> must NOT be flagged!
@@ -83,8 +84,14 @@ import Testing
     try Data("API_KEY=secret".utf8).write(to: wtSecret.appendingPathComponent(".env"))
 
     let oldDate = Date().addingTimeInterval(-10 * 86_400)
-    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: wtClean.path)
-    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: wtSecret.path)
+    for sub in [wtClean, wtSecret] {
+        if let enumerator = fm.enumerator(atPath: sub.path) {
+            for case let rel as String in enumerator {
+                try? fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: sub.appendingPathComponent(rel).path)
+            }
+        }
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: sub.path)
+    }
 
     let report = ClutterAudit.scan(
         devRoots: [tmp.path],
@@ -129,8 +136,66 @@ import Testing
                                safety: .safe, rebuildCost: .localRebuild, estimatedBytes: 4096, detail: "10d", repoRoot: tmp.path)
     #expect(ClutterActions.trashCache(safeItem, activeCWDs: [tmp.path]) == .inUse)
 
-    // Safe inactive cache moves to Trash cleanly.
-    let outcome = ClutterActions.trashCache(safeItem, activeCWDs: [])
+    // Safe inactive cache moves to Trash cleanly (when stale).
+    let oldDate = Date().addingTimeInterval(-10 * 86_400)
+    try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: buildDir.appendingPathComponent("a.o").path)
+    try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: buildDir.path)
+    let outcome = ClutterActions.trashCache(safeItem, staleDays: 7, activeCWDs: [])
     #expect(outcome == .trashed(bytes: 4096))
     #expect(!FileManager.default.fileExists(atPath: buildDir.path))
+}
+
+@Test func opusFinalReviewRegressionsNestedBuildEnvFreshFileAndConfigStaleDays() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vital-reg-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let fm = FileManager.default
+
+    // 1. Newest file inside .build is fresh (0d) even though parent .build dir has old mtime -> must be .review, NOT .safe!
+    let repo = tmp.appendingPathComponent("fresh-inner")
+    let buildDir = repo.appendingPathComponent(".build")
+    try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+    try Data("// Package".utf8).write(to: repo.appendingPathComponent("Package.swift"))
+    try Data(repeating: 1, count: 64_000).write(to: buildDir.appendingPathComponent("recent.o"))
+    let oldDate = Date().addingTimeInterval(-20 * 86_400)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: buildDir.path)
+    // `recent.o` keeps today's mtime!
+    let r1 = ClutterAudit.scan(devRoots: [tmp.path], staleDays: 7, minBytes: 1_000, includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
+    #expect(r1.items.first { $0.name == "fresh-inner / .build" }?.safety == .review)
+
+    // 2. Config staleDays (30) is honored when staleDays arg is nil.
+    let cfgDir = tmp.appendingPathComponent(".config/vital")
+    try fm.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+    try Data("{\"staleDays\":30}".utf8).write(to: cfgDir.appendingPathComponent("config.json"))
+    let r2 = ClutterAudit.scan(home: tmp.path, devRoots: [tmp.path], staleDays: nil, minBytes: 1_000, includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
+    #expect(r2.staleDays == 30)
+
+    // 3. Worktree with tracked `build/` containing ignored `build/.env` must be `.review` (NOT `.safe`).
+    guard ClutterAudit.hasGitTools() else { return }
+    let gitRepo = tmp.appendingPathComponent("gitrepo")
+    try fm.createDirectory(at: gitRepo.appendingPathComponent("build"), withIntermediateDirectories: true)
+    @discardableResult
+    func git(_ args: [String], in dir: URL) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = args
+        p.currentDirectoryURL = dir
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+    #expect(git(["init", "-b", "main"], in: gitRepo))
+    #expect(git(["config", "user.email", "t@vital.local"], in: gitRepo))
+    #expect(git(["config", "user.name", "Vital"], in: gitRepo))
+    try Data("build/.env\n".utf8).write(to: gitRepo.appendingPathComponent(".gitignore"))
+    try Data("keep".utf8).write(to: gitRepo.appendingPathComponent("build/README.txt"))
+    #expect(git(["add", "."], in: gitRepo))
+    #expect(git(["commit", "-m", "init"], in: gitRepo))
+
+    let wt = tmp.appendingPathComponent("wt-build-env")
+    #expect(git(["worktree", "add", "-b", "feat-env", wt.path], in: gitRepo))
+    try Data("SECRET=1".utf8).write(to: wt.appendingPathComponent("build/.env"))
+    let check = ClutterAudit.inspectWorktreeSafety(wtPath: wt.path, repo: gitRepo.path, branch: "feat-env")
+    #expect(!check.isCleanAndSafe)
+    #expect(check.reason.contains("ignored"))
 }

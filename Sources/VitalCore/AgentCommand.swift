@@ -7,7 +7,7 @@ public struct AgentCommand: Equatable, Sendable {
         case status
         case budget
         case ports
-        case clutter(staleDays: Int)
+        case clutter(staleDays: Int?)
         case skill(install: Bool, force: Bool)
         case apps(by: RankMetric, limit: Int, processes: Bool)
         case history(metric: HistoryMetric, window: TimeInterval)
@@ -45,7 +45,7 @@ public struct AgentCommand: Equatable, Sendable {
         var json = false
         var by: RankMetric = .cpu, limit = 10, processes = false
         var metric: HistoryMetric = .cpu, window: TimeInterval = 3600
-        var staleDays = 7, force = false
+        var staleDays: Int? = nil, force = false
         var positional: [String] = []
 
         func value(_ option: String, _ inline: String?) throws -> String {

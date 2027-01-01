@@ -620,9 +620,9 @@ struct ClutterCategoryRow: View {
                             InlineActionButton(
                                 model: model,
                                 id: "clean:\(category.rawValue)",
-                                label: isWT ? "Remove \(safeItems.count) via Git" : "Move to Trash",
+                                label: isWT ? "Remove \(safeItems.count) via Git" : "Move \(safeItems.count) to Trash",
                                 confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
-                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(Format.bytes(safeBytes, base: .decimal)) to Trash?",
+                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
                                 detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
                                 destructive: true,
                                 translucent: true

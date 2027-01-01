@@ -176,9 +176,13 @@ public enum ProcessCWD {
     }
 
     public static func isPathActive(_ path: String, activeCWDs: Set<String>) -> Bool {
-        let norm = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let norm = resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
         let prefix = norm + "/"
-        return activeCWDs.contains { $0 == norm || $0.hasPrefix(prefix) }
+        return activeCWDs.contains { raw in
+            let r = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+            return r == norm || r.hasPrefix(prefix)
+        }
     }
 }
 
@@ -190,22 +194,26 @@ public enum ClutterAudit {
         home: String = NSHomeDirectory(),
         devRoots: [String]? = nil,
         excludePaths: Set<String> = [],
-        staleDays: Int = 7,
+        staleDays: Int? = nil,
         minBytes: UInt64 = minItemBytes,
         includeGlobalCaches: Bool = true,
         activeCWDs: Set<String>? = nil,
+        runningToolNames: Set<String>? = nil,
         now: Date = Date()
     ) -> ClutterReport {
         let cfg = VitalConfig.load(home: home)
-        let effectiveStale = staleDays > 0 ? staleDays : (cfg.staleDays ?? 7)
+        let effectiveStale = staleDays ?? cfg.staleDays ?? 7
         let roots = devRoots ?? cfg.devRoots ?? ClutterRegistry.defaultDevRoots(home: home)
         let excluded = excludePaths.union(cfg.excludePaths ?? [])
         let liveCWDs = activeCWDs ?? ProcessCWD.activeDirectories()
+        let liveTools = runningToolNames ?? currentRunningProcessNames()
 
         var items: [ClutterItem] = []
 
         if includeGlobalCaches {
-            items.append(contentsOf: scanGlobalCaches(home: home, excluded: excluded, activeCWDs: liveCWDs, minBytes: minBytes, now: now))
+            items.append(contentsOf: scanGlobalCaches(home: home, excluded: excluded, activeCWDs: liveCWDs,
+                                                      runningTools: liveTools, staleDays: effectiveStale,
+                                                      minBytes: minBytes, now: now))
         }
 
         let (projectItems, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
@@ -218,9 +226,40 @@ public enum ClutterAudit {
         return ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: items)
     }
 
+    static func currentRunningProcessNames() -> Set<String> {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        let count = max(0, min(pids.count, Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))))
+        var out = Set<String>()
+        for pid in pids.prefix(count) where pid > 0 {
+            var buf = [CChar](repeating: 0, count: 64)
+            proc_name(pid, &buf, UInt32(buf.count))
+            let n = String(cString: buf).lowercased()
+            if !n.isEmpty { out.insert(n) }
+        }
+        return out
+    }
+
+    private static let owningToolsByCacheName: [String: [String]] = [
+        "Xcode DerivedData": ["xcode", "xcodebuild", "swift-frontend", "sourcekit-lsp"],
+        "CoreSimulator caches": ["xcode", "xcodebuild", "simulator", "simctl"],
+        "SwiftPM cache": ["swift", "swift-package", "xcodebuild", "xcode"],
+        "CocoaPods cache": ["pod", "ruby"],
+        "npm cache": ["npm", "node"],
+        "pnpm store": ["pnpm", "node"],
+        "Yarn cache": ["yarn", "node"],
+        "Bun install cache": ["bun"],
+        "pip cache": ["pip", "pip3", "python", "python3"],
+        "uv cache": ["uv"],
+        "Cargo registry cache": ["cargo", "rustc"],
+        "Go build cache": ["go", "compile"],
+        "Gradle caches": ["gradle", "java"],
+        "Homebrew cache": ["brew"],
+    ]
+
     // MARK: global caches
 
     static func scanGlobalCaches(home: String, excluded: Set<String>, activeCWDs: Set<String>,
+                                 runningTools: Set<String>, staleDays: Int,
                                  minBytes: UInt64, now: Date) -> [ClutterItem] {
         var out: [ClutterItem] = []
         let fm = FileManager.default
@@ -228,17 +267,23 @@ public enum ClutterAudit {
             for rel in rule.relativePaths {
                 let path = home + "/" + rel
                 guard !excluded.contains(path), fm.fileExists(atPath: path) else { continue }
-                let bytes = allocatedBytes(at: path)
+                let (bytes, newest) = allocatedBytesAndNewestMtime(at: path)
                 guard bytes >= minBytes else { continue }
-                let age = ageInDays(of: path, now: now)
-                let active = ProcessCWD.isPathActive(path, activeCWDs: activeCWDs)
-                let safety: ClutterSafety = active ? .inUse : rule.defaultSafety
+                let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
+                let toolActive = (owningToolsByCacheName[rule.name] ?? []).contains { runningTools.contains($0) }
+                let active = toolActive || ProcessCWD.isPathActive(path, activeCWDs: activeCWDs)
+                let safety: ClutterSafety
                 let detail: String
-                switch safety {
-                case .inUse: detail = "in use"
-                case .manual: detail = "re-download · manual"
-                case .review: detail = age.map { "review · \($0)d" } ?? "review"
-                case .safe: detail = rule.rebuildCost == .localRebuild ? "local rebuild" : "re-downloadable"
+                if rule.defaultSafety == .manual {
+                    safety = .manual; detail = "re-download · manual"
+                } else if active {
+                    safety = .inUse; detail = "in use"
+                } else if rule.defaultSafety == .review {
+                    safety = .review; detail = "review · \(age)d"
+                } else if age >= staleDays {
+                    safety = .safe; detail = (rule.rebuildCost == .localRebuild ? "local rebuild" : "re-downloadable") + " · \(age)d"
+                } else {
+                    safety = .review; detail = "recent · \(age)d"
                 }
                 out.append(ClutterItem(
                     id: "global:\(path)", name: rule.name, path: path,
@@ -280,9 +325,12 @@ public enum ClutterAudit {
                 if rule.requiresLockfile && !ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) }) { continue }
                 let artifactPath = dir + "/" + dirName
                 guard !excluded.contains(artifactPath), seenArtifacts.insert(artifactPath).inserted else { continue }
-                let bytes = allocatedBytes(at: artifactPath)
+                // Skip committed/tracked dependency directories (e.g. vendored Pods/ or node_modules/).
+                if kidSet.contains(".git"), hasGitTools(),
+                   let tracked = runGit(["ls-files", "--", dirName], in: dir), !tracked.isEmpty { continue }
+                let (bytes, newest) = allocatedBytesAndNewestMtime(at: artifactPath)
                 guard bytes >= minBytes else { continue }
-                let age = ageInDays(of: artifactPath, now: now) ?? 0
+                let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
                 let active = ProcessCWD.isPathActive(dir, activeCWDs: activeCWDs)
                 let safety: ClutterSafety
                 let detail: String
@@ -341,12 +389,12 @@ public enum ClutterAudit {
             for wt in entries.dropFirst() {
                 guard !wt.path.isEmpty, !excluded.contains(wt.path), seen.insert(wt.path).inserted else { continue }
                 guard FileManager.default.fileExists(atPath: wt.path) else { continue }
-                let bytes = allocatedBytes(at: wt.path)
+                let (bytes, newest) = allocatedBytesAndNewestMtime(at: wt.path)
                 guard bytes >= minBytes else { continue }
 
-                let age = ageInDays(of: wt.path, now: now) ?? 0
+                let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
                 let active = ProcessCWD.isPathActive(wt.path, activeCWDs: activeCWDs)
-                let inspection = inspectWorktreeSafety(wt: wt, repo: repo)
+                let inspection = inspectWorktreeSafety(wtPath: wt.path, repo: repo, branch: wt.branch)
 
                 let safety: ClutterSafety
                 let detail: String
@@ -410,19 +458,22 @@ public enum ClutterAudit {
         return out
     }
 
-    private struct WorktreeSafetyResult {
-        var isCleanAndSafe: Bool
-        var isMerged: Bool
-        var reason: String
+    public struct WorktreeSafetyResult: Sendable {
+        public var isCleanAndSafe: Bool
+        public var isMerged: Bool
+        public var reason: String
     }
 
-    private static let safeIgnoredPrefixes = [
+    /// Only whole ignored artifact directories (never files nested inside a tracked `build/` dir like `build/.env`).
+    private static let safeIgnoredDirs: Set<String> = [
         "node_modules/", ".build/", "target/", ".next/", ".nuxt/", ".turbo/", ".vite/",
         ".venv/", "venv/", "__pycache__/", ".pytest_cache/", "Pods/", ".gradle/", "dist/", "build/", ".swiftpm/"
     ]
 
-    private static func inspectWorktreeSafety(wt: WorktreeEntry, repo: String) -> WorktreeSafetyResult {
-        guard let statusData = runGit(["status", "--porcelain", "--ignored=matching", "-z"], in: wt.path) else {
+    /// Shared by both `ClutterAudit` and `ClutterActions.removeWorktree` so removal always re-verifies HEAD,
+    /// merge reachability, ignored files, and hidden skip-worktree/assume-unchanged edits.
+    public static func inspectWorktreeSafety(wtPath: String, repo: String, branch: String?) -> WorktreeSafetyResult {
+        guard let statusData = runGit(["status", "--porcelain", "--ignored=matching", "-z"], in: wtPath) else {
             return .init(isCleanAndSafe: false, isMerged: false, reason: "status unreadable")
         }
         let entries = statusData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
@@ -433,7 +484,7 @@ public enum ClutterAudit {
             let code = String(line.prefix(2))
             let rel = String(line.dropFirst(3))
             if code == "!!" {
-                if !safeIgnoredPrefixes.contains(where: { rel == String($0.dropLast()) || rel.hasPrefix($0) }) {
+                if !safeIgnoredDirs.contains(rel) {
                     hasSensitiveIgnored = true
                 }
             } else if code == "??" {
@@ -446,25 +497,40 @@ public enum ClutterAudit {
         if hasUntracked { return .init(isCleanAndSafe: false, isMerged: false, reason: "untracked files") }
         if hasSensitiveIgnored { return .init(isCleanAndSafe: false, isMerged: false, reason: "ignored local files") }
 
-        // Check if HEAD is reachable from another branch (never strand a detached or unmerged commit).
-        guard let head = wt.head, !head.isEmpty,
+        // Check for skip-worktree ('S') or assume-unchanged (lowercase) flags that hide edits from `git status`.
+        if let lsData = runGit(["ls-files", "-v"], in: wtPath) {
+            for line in String(decoding: lsData, as: UTF8.self).split(separator: "\n") {
+                guard let flag = line.first else { continue }
+                if flag == "S" || (flag.isASCII && flag.isLowercase) {
+                    return .init(isCleanAndSafe: false, isMerged: false, reason: "hidden local edits")
+                }
+            }
+        }
+
+        // Re-read current HEAD directly from the worktree (never trust a cached commit hash).
+        guard let headData = runGit(["rev-parse", "HEAD"], in: wtPath) else {
+            return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
+        }
+        let head = String(decoding: headData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !head.isEmpty,
               let branchesData = runGit(["branch", "--contains", head, "--format=%(refname:short)"], in: repo) else {
             return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
         }
         let branches = String(decoding: branchesData, as: UTF8.self)
             .split(separator: "\n").map(String.init)
-            .filter { !$0.isEmpty && $0 != wt.branch }
+            .filter { !$0.isEmpty && $0 != branch }
         if branches.isEmpty {
             return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
         }
         return .init(isCleanAndSafe: true, isMerged: true, reason: "clean")
     }
 
-    /// Runs git with `core.fsmonitor=false` so untrusted repos can never execute hooks during inspection.
+    /// Runs git read-only with `--no-optional-locks` and `core.fsmonitor=false` so untrusted repos
+    /// cannot execute hooks and inspection never contends with `.git/index.lock`.
     static func runGit(_ args: [String], in directory: String) -> Data? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] + args
+        p.arguments = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] + args
         p.currentDirectoryURL = URL(fileURLWithPath: directory)
         let out = Pipe()
         p.standardOutput = out
@@ -481,28 +547,36 @@ public enum ClutterAudit {
 
     // MARK: filesystem helpers
 
-    /// Allocated disk blocks deduplicating hard links by `(st_dev, st_ino)`.
     public static func allocatedBytes(at path: String) -> UInt64 {
-        guard let cpath = strdup(path) else { return 0 }
+        allocatedBytesAndNewestMtime(at: path).bytes
+    }
+
+    /// Allocated disk blocks (hard-link deduplicated) AND newest modification time anywhere in the subtree.
+    public static func allocatedBytesAndNewestMtime(at path: String) -> (bytes: UInt64, newestMtime: Date?) {
+        guard let cpath = strdup(path) else { return (0, nil) }
         defer { free(cpath) }
         var argv: [UnsafeMutablePointer<CChar>?] = [cpath, nil]
-        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
+        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return (0, nil) }
         defer { fts_close(fts) }
 
         struct Inode: Hashable { var dev: dev_t; var ino: ino_t }
         var seenHardLinks = Set<Inode>()
         var total: UInt64 = 0
+        var newestSec: time_t = 0
 
         while let ent = fts_read(fts) {
             let info = Int32(ent.pointee.fts_info)
             guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE || info == FTS_DEFAULT || info == FTS_D,
                   let st = ent.pointee.fts_statp else { continue }
+            if st.pointee.st_mtimespec.tv_sec > newestSec {
+                newestSec = st.pointee.st_mtimespec.tv_sec
+            }
             if info == FTS_F && st.pointee.st_nlink > 1 {
                 if !seenHardLinks.insert(Inode(dev: st.pointee.st_dev, ino: st.pointee.st_ino)).inserted { continue }
             }
             total &+= UInt64(max(0, st.pointee.st_blocks)) * 512
         }
-        return total
+        return (total, newestSec > 0 ? Date(timeIntervalSince1970: TimeInterval(newestSec)) : nil)
     }
 
     static func ageInDays(of path: String, now: Date) -> Int? {

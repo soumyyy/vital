@@ -35,27 +35,29 @@ public enum AgentDetector {
     public struct Rule: Sendable {
         public var displayName: String
         public var kind: AgentKind
-        public var matchTokens: [String]
+        public var exactNames: Set<String>
+        public var exactBundles: Set<String>
+        public var mcpPrefix: Bool = false
     }
 
     public static let rules: [Rule] = [
-        .init(displayName: "Claude Code", kind: .codingAgent, matchTokens: ["claude"]),
-        .init(displayName: "Codex", kind: .codingAgent, matchTokens: ["codex"]),
-        .init(displayName: "T3 Code", kind: .codingAgent, matchTokens: ["t3 code", "t3-code"]),
-        .init(displayName: "Antigravity", kind: .codingAgent, matchTokens: ["antigravity", "agy"]),
-        .init(displayName: "Cursor", kind: .codingAgent, matchTokens: ["cursor"]),
-        .init(displayName: "Windsurf", kind: .codingAgent, matchTokens: ["windsurf"]),
-        .init(displayName: "OpenCode", kind: .codingAgent, matchTokens: ["opencode"]),
-        .init(displayName: "Aider", kind: .codingAgent, matchTokens: ["aider"]),
-        .init(displayName: "Gemini CLI", kind: .codingAgent, matchTokens: ["gemini-cli"]),
-        .init(displayName: "Goose", kind: .codingAgent, matchTokens: ["goose"]),
-        .init(displayName: "Ollama", kind: .localAI, matchTokens: ["ollama"]),
-        .init(displayName: "LM Studio", kind: .localAI, matchTokens: ["lm studio", "lmstudio"]),
-        .init(displayName: "llama.cpp", kind: .localAI, matchTokens: ["llama-server", "llama-cli"]),
-        .init(displayName: "MLX", kind: .localAI, matchTokens: ["mlx_lm", "mlx-lm"]),
-        .init(displayName: "vLLM", kind: .localAI, matchTokens: ["vllm"]),
-        .init(displayName: "ComfyUI", kind: .localAI, matchTokens: ["comfyui"]),
-        .init(displayName: "MCP Server", kind: .mcpServer, matchTokens: ["mcp-server", "mcp_", "@modelcontextprotocol"]),
+        .init(displayName: "Claude Code", kind: .codingAgent, exactNames: ["claude"], exactBundles: ["claude.app"]),
+        .init(displayName: "Codex", kind: .codingAgent, exactNames: ["codex"], exactBundles: ["codex.app"]),
+        .init(displayName: "T3 Code", kind: .codingAgent, exactNames: ["t3-code", "t3 code"], exactBundles: ["t3 code.app", "t3 code (nightly).app"]),
+        .init(displayName: "Antigravity", kind: .codingAgent, exactNames: ["antigravity", "agy", "antigravity-acp"], exactBundles: ["antigravity.app"]),
+        .init(displayName: "Cursor", kind: .codingAgent, exactNames: ["cursor"], exactBundles: ["cursor.app"]),
+        .init(displayName: "Windsurf", kind: .codingAgent, exactNames: ["windsurf"], exactBundles: ["windsurf.app"]),
+        .init(displayName: "OpenCode", kind: .codingAgent, exactNames: ["opencode"], exactBundles: ["opencode.app"]),
+        .init(displayName: "Aider", kind: .codingAgent, exactNames: ["aider"], exactBundles: []),
+        .init(displayName: "Gemini CLI", kind: .codingAgent, exactNames: ["gemini-cli"], exactBundles: []),
+        .init(displayName: "Goose", kind: .codingAgent, exactNames: ["goose", "goose-cli"], exactBundles: ["goose.app"]),
+        .init(displayName: "Ollama", kind: .localAI, exactNames: ["ollama"], exactBundles: ["ollama.app"]),
+        .init(displayName: "LM Studio", kind: .localAI, exactNames: ["lmstudio", "lms"], exactBundles: ["lm studio.app"]),
+        .init(displayName: "llama.cpp", kind: .localAI, exactNames: ["llama-server", "llama-cli"], exactBundles: []),
+        .init(displayName: "MLX", kind: .localAI, exactNames: ["mlx_lm", "mlx-lm"], exactBundles: []),
+        .init(displayName: "vLLM", kind: .localAI, exactNames: ["vllm"], exactBundles: []),
+        .init(displayName: "ComfyUI", kind: .localAI, exactNames: ["comfyui"], exactBundles: []),
+        .init(displayName: "MCP Server", kind: .mcpServer, exactNames: [], exactBundles: [], mcpPrefix: true),
     ]
 
     public static func detect(
@@ -91,12 +93,12 @@ public enum AgentDetector {
             if !hasMatchedAncestor { roots.append(entry) }
         }
 
-        // Collect all PIDs across matched trees so we only query listening sockets for agent PIDs.
+        // Collect all PIDs across matched trees, pruning managed services and unrelated `.app` bundles.
         var claimed = Set<ProcessKey>()
         var subtrees: [(root: ProcessRow, rule: Rule, members: [ProcessRow])] = []
         for entry in roots.sorted(by: { $0.row.footprintBytes > $1.row.footprintBytes }) {
             if claimed.contains(entry.row.key) { continue }
-            let members = tree.subtree(rootPid: entry.row.pid).filter { !claimed.contains($0.key) }
+            let members = safeAgentSubtree(root: entry.row, tree: tree, claimed: claimed, selfPid: selfPid)
             guard !members.isEmpty else { continue }
             for m in members { claimed.insert(m.key) }
             subtrees.append((entry.row, entry.rule, members))
@@ -138,17 +140,42 @@ public enum AgentDetector {
         }.sorted { $0.footprintBytes > $1.footprintBytes }
     }
 
+    /// Prunes managed services (postgres, docker, ollama, shells) and unrelated `.app` bundles
+    /// so stopping an agent tree never collateral-kills databases or other desktop apps.
+    private static func safeAgentSubtree(root: ProcessRow, tree: ProcessTree, claimed: Set<ProcessKey>, selfPid: Int32) -> [ProcessRow] {
+        let rootBundle = Grouping.bundlePath(of: root.path)
+        var out: [ProcessRow] = [root]
+        var visited: Set<Int32> = [root.pid]
+        var frontier: [(pid: Int32, depth: Int)] = [(root.pid, 0)]
+        while !frontier.isEmpty {
+            let (pid, depth) = frontier.removeFirst()
+            guard depth < 32, let kids = tree.childrenByPid[pid] else { continue }
+            for kid in kids where !visited.contains(kid.pid) && !claimed.contains(kid.key) {
+                visited.insert(kid.pid)
+                if Protection.isProtected(pid: kid.pid, name: kid.name, selfPid: selfPid) { continue }
+                if LeftoverClassifier.isManagedService(kid) { continue }
+                if let kidBundle = Grouping.bundlePath(of: kid.path), kidBundle != rootBundle { continue }
+                out.append(kid)
+                frontier.append((kid.pid, depth + 1))
+            }
+        }
+        return out
+    }
+
     public static func matchRule(for row: ProcessRow) -> Rule? {
-        // Avoid false positives on system binaries in /System or /usr/libexec.
         if row.path.hasPrefix("/System/") || row.path.hasPrefix("/usr/libexec/") { return nil }
         let name = row.name.lowercased()
-        let path = row.path.lowercased()
+        let bundleName = Grouping.bundlePath(of: row.path).map { ($0 as NSString).lastPathComponent.lowercased() }
+        let pathComponents = row.path.lowercased().split(separator: "/").map(String.init)
         for rule in rules {
-            for token in rule.matchTokens {
-                if name == token || name.contains(token) || path.contains("/" + token) || path.contains(token + ".app") {
+            if rule.mcpPrefix {
+                if name.hasPrefix("mcp-server") || name.hasPrefix("mcp_") || pathComponents.contains("@modelcontextprotocol") {
                     return rule
                 }
+                continue
             }
+            if rule.exactNames.contains(name) { return rule }
+            if let b = bundleName, rule.exactBundles.contains(b) { return rule }
         }
         return nil
     }

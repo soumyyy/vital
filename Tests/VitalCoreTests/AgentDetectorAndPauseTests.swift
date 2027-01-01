@@ -54,3 +54,25 @@ private final class FakePauseControl: ProcessControl, @unchecked Sendable {
     #expect(control.signaled[0].1 == SIGCONT)
     #expect(reg2.all().isEmpty)
 }
+
+@Test func agentDetectorRejectsFalsePositivesAndPrunesManagedAndOtherApps() {
+    let falsePositives = [
+        ProcessRow(key: .init(pid: 1, start: 1), name: "CodexBarWidget", path: "/Applications/CodexBar.app/Contents/PlugIns/CodexBarWidget.appex/Contents/MacOS/CodexBarWidget"),
+        ProcessRow(key: .init(pid: 2, start: 2), name: "mongoose", path: "/usr/local/bin/mongoose"),
+        ProcessRow(key: .init(pid: 3, start: 3), name: "server", path: "/Users/dev/Developer/cursor-clone/server"),
+    ]
+    #expect(AgentDetector.detect(rows: falsePositives, includeLiveDetails: false, selfPid: 999).isEmpty)
+
+    // Real Cursor root with postgres, zsh, and unrelated Safari below it -> only Cursor stays in members.
+    let cursor = ProcessRow(key: .init(pid: 50, start: 1), name: "Cursor", path: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                            footprintBytes: 400_000_000, lineage: .init(ppid: 1, pgid: 50, uid: 501))
+    let pg = ProcessRow(key: .init(pid: 51, start: 2), name: "postgres", path: "/opt/homebrew/bin/postgres",
+                        footprintBytes: 200_000_000, lineage: .init(ppid: 50, pgid: 50, uid: 501))
+    let zsh = ProcessRow(key: .init(pid: 52, start: 3), name: "zsh", path: "/bin/zsh",
+                         footprintBytes: 10_000_000, lineage: .init(ppid: 50, pgid: 50, uid: 501))
+    let safari = ProcessRow(key: .init(pid: 53, start: 4), name: "Safari", path: "/Applications/Safari.app/Contents/MacOS/Safari",
+                            footprintBytes: 300_000_000, lineage: .init(ppid: 50, pgid: 50, uid: 501))
+    let trees = AgentDetector.detect(rows: [cursor, pg, zsh, safari], includeLiveDetails: false, selfPid: 999)
+    #expect(trees.count == 1)
+    #expect(trees[0].members.map(\.pid) == [50])
+}

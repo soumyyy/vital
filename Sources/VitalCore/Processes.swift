@@ -1,9 +1,63 @@
 import Foundation
 
-public struct ProcessKey: Hashable, Sendable {
+public struct ProcessKey: Hashable, Codable, Sendable {
     public var pid: Int32
     public var start: UInt64          // process start time (mach absolute); survives pid reuse
     public init(pid: Int32, start: UInt64) { self.pid = pid; self.start = start }
+}
+
+/// Parent/group/ownership metadata sampled from PROC_PIDTBSDINFO. Nil when unreadable.
+public struct ProcessLineage: Equatable, Sendable {
+    public var ppid: Int32
+    public var pgid: Int32
+    public var uid: UInt32
+    public var startedAt: Date?
+    public var isStopped: Bool
+    public init(ppid: Int32, pgid: Int32, uid: UInt32, startedAt: Date? = nil, isStopped: Bool = false) {
+        self.ppid = ppid; self.pgid = pgid; self.uid = uid; self.startedAt = startedAt; self.isStopped = isStopped
+    }
+}
+
+/// Sustained memory footprint growth observed over at least 60 seconds.
+public struct MemoryGrowth: Equatable, Sendable {
+    public var bytesPerMinute: Double
+    public var observedSeconds: TimeInterval
+    public init(bytesPerMinute: Double, observedSeconds: TimeInterval) {
+        self.bytesPerMinute = bytesPerMinute; self.observedSeconds = observedSeconds
+    }
+}
+
+public enum LeftoverConfidence: String, Codable, Equatable, Sendable {
+    case confirmed   // Vital observed the parent exit and the process detached
+    case likely      // Strong heuristic match (detached, dead group leader, known helper, owning app gone, >10m old)
+}
+
+public enum LeftoverReason: String, Codable, Equatable, Sendable {
+    case parentExitObserved
+    case groupLeaderGone
+    case knownHelper
+    case owningAppGone
+}
+
+/// A detached helper root plus all of its live descendants.
+public struct LeftoverTree: Identifiable, Sendable {
+    public var root: ProcessKey
+    public var name: String
+    public var members: [ProcessRow]
+    public var formerOwner: String?
+    public var confidence: LeftoverConfidence
+    public var reasons: [LeftoverReason]
+    public var footprintBytes: UInt64
+    public var cpuCores: Double
+    public var isProtected: Bool
+    public var id: ProcessKey { root }
+    public init(root: ProcessKey, name: String, members: [ProcessRow], formerOwner: String? = nil,
+                confidence: LeftoverConfidence, reasons: [LeftoverReason],
+                footprintBytes: UInt64, cpuCores: Double = 0, isProtected: Bool = false) {
+        self.root = root; self.name = name; self.members = members; self.formerOwner = formerOwner
+        self.confidence = confidence; self.reasons = reasons
+        self.footprintBytes = footprintBytes; self.cpuCores = cpuCores; self.isProtected = isProtected
+    }
 }
 
 public struct ProcessRow: Identifiable, Sendable {
@@ -18,15 +72,19 @@ public struct ProcessRow: Identifiable, Sendable {
     public var diskReadBytesPerSec: Double
     public var diskWriteBytesPerSec: Double
     public var diskWrittenTotal: UInt64   // bytes written since the process started
+    public var lineage: ProcessLineage?
+    public var growth: MemoryGrowth?
     public var id: ProcessKey { key }
     public var pid: Int32 { key.pid }
     public init(key: ProcessKey, name: String, path: String, responsiblePid: Int32? = nil,
                 cpuCores: Double = 0, footprintBytes: UInt64 = 0, watts: Double? = nil, wakeupsPerSec: Double = 0,
-                diskReadBytesPerSec: Double = 0, diskWriteBytesPerSec: Double = 0, diskWrittenTotal: UInt64 = 0) {
+                diskReadBytesPerSec: Double = 0, diskWriteBytesPerSec: Double = 0, diskWrittenTotal: UInt64 = 0,
+                lineage: ProcessLineage? = nil, growth: MemoryGrowth? = nil) {
         self.diskReadBytesPerSec = diskReadBytesPerSec; self.diskWriteBytesPerSec = diskWriteBytesPerSec
         self.diskWrittenTotal = diskWrittenTotal
         self.key = key; self.name = name; self.path = path; self.responsiblePid = responsiblePid
         self.cpuCores = cpuCores; self.footprintBytes = footprintBytes; self.watts = watts; self.wakeupsPerSec = wakeupsPerSec
+        self.lineage = lineage; self.growth = growth
     }
 }
 
@@ -45,6 +103,9 @@ public struct AppGroup: Identifiable, Sendable {
     public var diskBytesPerSec: Double { diskReadBytesPerSec + diskWriteBytesPerSec }
     public var isProtected: Bool
     public var isAggregate: Bool      // the "System and other users" remainder row
+    public var maxGrowthBytesPerMinute: Double? {
+        processes.compactMap(\.growth?.bytesPerMinute).max()
+    }
     public init(id: String, name: String, bundlePath: String? = nil, processes: [ProcessRow] = [],
                 cpuCores: Double = 0, footprintBytes: UInt64 = 0, watts: Double? = nil, wakeupsPerSec: Double = 0,
                 isProtected: Bool = false, isAggregate: Bool = false) {

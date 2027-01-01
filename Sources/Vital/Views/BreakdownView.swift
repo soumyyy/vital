@@ -41,6 +41,10 @@ struct BreakdownView: View {
             let system = model.tab == .heat ? nil : all.first { $0.isAggregate }
             VStack(alignment: .leading, spacing: 6) {
                 VStack(spacing: 0) {
+                    if model.tab == .memory, !model.leftovers.isEmpty {
+                        LeftoversRow(model: model, trees: model.leftovers)
+                        Divider().opacity(0.35).padding(.vertical, 3)
+                    }
                     if groups.isEmpty {
                         Text("No app is drawing noticeable power.").font(Typo.small).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
@@ -84,7 +88,10 @@ struct GroupRow: View {
                         HStack(spacing: 6) {
                             Text(group.name).font(Typo.mediumBold).lineLimit(1)
                                 .foregroundStyle(group.isAggregate ? .secondary : .primary)
-                            if let label = processLabel {
+                            if model.tab == .memory, let rate = group.maxGrowthBytesPerMinute {
+                                Text("+\(Format.bytes(UInt64(rate), base: .binary))/m")
+                                    .font(Typo.small).foregroundStyle(Palette.orange).lineLimit(1).fixedSize()
+                            } else if let label = processLabel {
                                 Text(label).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
                             }
                         }
@@ -168,10 +175,117 @@ struct GroupRow: View {
         } else if group.isProtected {
             Label("Protected: Vital will not quit this", systemImage: "lock.fill")
         } else {
+            let countNote = PendingAction.processCount(group.processes.count).map { "\($0) will close. " } ?? ""
             HStack(spacing: 8) {
                 Spacer()
-                Button("Quit") { model.request(.quit, [group]) }.buttonStyle(PillButton())
-                Button("Force Quit") { model.request(.force, [group]) }.buttonStyle(PillButton(destructive: true))
+                if model.inlineConfirm?.id != "force:\(group.id)" {
+                    InlineActionButton(
+                        model: model,
+                        id: "quit:\(group.id)",
+                        label: "Quit",
+                        confirmLabel: "Confirm Quit",
+                        title: "Quit \(group.name)?",
+                        detail: countNote + "The app can ask you to save first.",
+                        destructive: false
+                    ) { model.quitGroup(group, force: false) }
+                }
+                if model.inlineConfirm?.id != "quit:\(group.id)" {
+                    InlineActionButton(
+                        model: model,
+                        id: "force:\(group.id)",
+                        label: "Force Quit",
+                        confirmLabel: "Confirm Force",
+                        title: "Force Quit \(group.name)?",
+                        detail: countNote + "Unsaved work will be lost.",
+                        destructive: true
+                    ) { model.quitGroup(group, force: true) }
+                }
+            }
+        }
+    }
+}
+
+/// Collapsed-by-default leftover background processes row on the Memory tab.
+struct LeftoversRow: View {
+    @ObservedObject var model: PanelModel
+    let trees: [LeftoverTree]
+
+    private let rowID = "memory:leftovers"
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+    private var totalBytes: UInt64 { trees.reduce(0) { $0 + $1.footprintBytes } }
+    private var confirmed: [LeftoverTree] { trees.filter { $0.confidence == .confirmed && !$0.isProtected } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.orange)
+                        .frame(width: 20, height: 20)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.orange.opacity(0.16)))
+                    HStack(spacing: 6) {
+                        Text("Leftover background").font(Typo.mediumBold).lineLimit(1)
+                        Text("\(trees.count) \(trees.count == 1 ? "process" : "processes")")
+                            .font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    Text(Format.bytes(totalBytes, base: .binary)).font(Typo.medium).monospacedDigit()
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(trees) { t in
+                        HStack(spacing: 6) {
+                            Text(t.name).lineLimit(1).foregroundStyle(.primary)
+                            Text(t.confidence == .confirmed ? "detached" : "likely")
+                                .font(.system(size: 10)).foregroundStyle(t.confidence == .confirmed ? Palette.orange : .secondary)
+                            Spacer(minLength: 4)
+                            Text(Format.bytes(t.footprintBytes, base: .binary)).monospacedDigit()
+                            if !t.isProtected {
+                                InlineActionButton(
+                                    model: model,
+                                    id: "leftover:\(t.root.pid):\(t.root.start)",
+                                    label: "Quit",
+                                    confirmLabel: "Confirm",
+                                    title: "Quit \(t.name)?",
+                                    detail: t.formerOwner.map { "Detached after \($0) exited." } ?? "Using \(Format.bytes(t.footprintBytes, base: .binary)).",
+                                    destructive: true,
+                                    translucent: true
+                                ) { model.quitLeftovers([t]) }
+                            }
+                        }
+                    }
+                    if confirmed.count > 1 {
+                        let bytes = confirmed.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+                        HStack {
+                            Spacer()
+                            InlineActionButton(
+                                model: model,
+                                id: "leftover:allConfirmed",
+                                label: "Quit \(confirmed.count) confirmed",
+                                confirmLabel: "Confirm Quit",
+                                title: "Quit \(confirmed.count) detached processes?",
+                                detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
+                                destructive: true,
+                                translucent: true
+                            ) { model.quitLeftovers(confirmed) }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 30).padding(.bottom, 8)
             }
         }
     }

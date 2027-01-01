@@ -16,6 +16,8 @@ public final class Sampler {
     private let cpu = CPUSampler()
     private let processes = ProcessSampler()
     private var smoother = CPUSmoother()
+    private let growthTracker = GrowthTracker()
+    private let leftoverClassifier = LeftoverClassifier()
     private let networkSampler = NetworkSampler()
     private var lastBattery: (reading: BatteryReading?, time: Date)?
     private var lastBlockers: (blocks: [Int32: SleepBlock], time: Date)?
@@ -81,10 +83,10 @@ public final class Sampler {
             mode = newMode
             multiplier = 1
             if newMode == .closed {
-                processes.reset(); smoother.resetProcesses(); networkSampler.reset(); primedProcesses = false; primedAt = nil
+                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); leftoverClassifier.reset(); networkSampler.reset(); primedProcesses = false; primedAt = nil
                 lastBattery = nil; lastBlockers = nil; lastUnresponsive = nil
             } else if let at = primedAt, Date().timeIntervalSince(at) > SamplerPolicy.primeFreshFor {
-                processes.reset(); smoother.resetProcesses(); primedProcesses = false; primedAt = nil   // too old to give a fair rate
+                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); leftoverClassifier.reset(); primedProcesses = false; primedAt = nil   // too old to give a fair rate
             }
             if running {
                 scheduleTimer(); tick()
@@ -116,7 +118,7 @@ public final class Sampler {
             self?.queue.async {
                 guard let self, self.running else { return }
                 // Counters are meaningless across sleep: drop all deltas and start clean.
-                self.cpu.reset(); self.processes.reset(); self.smoother.reset(); self.networkSampler.reset(); self.primedProcesses = false; self.lastSwap = nil; self.lastPageIns = nil
+                self.cpu.reset(); self.processes.reset(); self.smoother.reset(); self.growthTracker.reset(); self.leftoverClassifier.reset(); self.networkSampler.reset(); self.primedProcesses = false; self.lastSwap = nil; self.lastPageIns = nil
                 self.scheduleTimer(); self.tick()
             }
         }
@@ -164,6 +166,7 @@ public final class Sampler {
         }
 
         var groups: [AppGroup] = []
+        var leftovers: [LeftoverTree] = []
         var unresponsive = Set<Int32>()
         var hasProcessData = false
         if open {
@@ -171,12 +174,20 @@ public final class Sampler {
             let me = getpid()
             sample.rows.removeAll { $0.pid == me }       // Vital never lists itself
             sample.rows = smoother.smooth(rows: sample.rows, at: started)
+            let growthMap = growthTracker.update(rows: sample.rows, at: started)
+            if !growthMap.isEmpty {
+                for i in sample.rows.indices {
+                    if let g = growthMap[sample.rows[i].key] { sample.rows[i].growth = g }
+                }
+            }
             hasProcessData = primedProcesses
             primedProcesses = true
             primedAt = nil
             if hasProcessData {
+                leftovers = leftoverClassifier.classify(rows: sample.rows, now: started)
+                let leftoverKeys = Set(leftovers.flatMap { $0.members.map(\.key) })
                 let sysCores = cpuReading.map { $0.total * Double($0.perCore.count) }
-                groups = Grouping.group(sample.rows, systemCPUCores: sysCores, memoryUsedBytes: memory?.usedBytes)
+                groups = Grouping.group(sample.rows, systemCPUCores: sysCores, memoryUsedBytes: memory?.usedBytes, excluding: leftoverKeys)
                 if lastUnresponsive == nil || started.timeIntervalSince(lastUnresponsive!.time) >= SamplerPolicy.unresponsiveCheckInterval {
                     var found = Set<Int32>()
                     for g in groups where g.bundlePath != nil {
@@ -213,7 +224,7 @@ public final class Sampler {
                             groups: groups, unresponsivePIDs: unresponsive, swapGrowthBytesPerSec: swapGrowth,
                             band: band, hasProcessData: hasProcessData,
                             network: network, battery: battery, sleepBlockers: blockers,
-                            pageInBytesPerSec: pageIn)
+                            pageInBytesPerSec: pageIn, leftovers: leftovers)
         lock.lock(); _latest = snap; lock.unlock()
         onSnapshot(snap)
 

@@ -61,6 +61,8 @@ final class PanelModel: ObservableObject {
     @Published var overview = true          // the page the panel opens on
     @Published var histories: Histories
     @Published var pending: PendingAction?
+    @Published var inlineConfirm: InlineConfirmState?
+    @Published var inlineConfirmReady = false
     @Published var toast: String?
 
     let icons = NSCache<NSString, NSImage>()
@@ -70,6 +72,9 @@ final class PanelModel: ObservableObject {
     var fanController: FanClient { appState.fanController }
     var fanAvailability: FanControlAvailability { appState.fanController.availability }
     private var toastTask: Task<Void, Never>?
+    private var armReadyTask: Task<Void, Never>?
+    /// Frozen snapshot while an inline confirmation is armed so rows and banners never shift under the cursor.
+    private var frozenSnapshot: Snapshot?
 
     init(appState: AppState) {
         self.appState = appState
@@ -78,6 +83,7 @@ final class PanelModel: ObservableObject {
         self.histories = appState.histories
         appState.onSnapshot = { [weak self] snap in
             guard let self else { return }
+            if self.inlineConfirm != nil { return }     // keep UI frozen while armed
             self.snapshot = snap
             self.history = appState.cpuHistory
             if self.overview { self.histories = appState.histories }       // only the Overview page graphs them
@@ -89,6 +95,7 @@ final class PanelModel: ObservableObject {
         storage.cancel()                     // scans run only while the panel is open
         fanController.panelClosed()
         toastTask?.cancel()
+        armReadyTask?.cancel()
     }
 
     // MARK: derived
@@ -99,6 +106,9 @@ final class PanelModel: ObservableObject {
     var status: Headline? { Health.status(tab.kind, snapshot) }
 
     var ranked: [AppGroup] { Ranking.sorted(snapshot.groups, by: tab.metric) }
+
+    var leftovers: [LeftoverTree] { snapshot.leftovers }
+    var confirmedLeftovers: [LeftoverTree] { snapshot.leftovers.filter { $0.confidence == .confirmed && !$0.isProtected } }
 
     func group(id: String) -> AppGroup? { snapshot.groups.first { $0.id == id } }
 
@@ -145,11 +155,13 @@ final class PanelModel: ObservableObject {
     // MARK: actions
 
     func toggleOverview() {
+        cancelConfirm()
         overview.toggle()
         if overview { histories = appState.histories }
     }
 
     func select(_ t: PanelTab) {
+        cancelConfirm()
         overview = false
         guard t != tab else { return }
         tab = t
@@ -157,7 +169,73 @@ final class PanelModel: ObservableObject {
     }
 
     func toggle(_ g: AppGroup) {
+        cancelConfirm()
         if expanded.contains(g.id) { expanded.remove(g.id) } else { expanded.insert(g.id) }
+    }
+
+    func armConfirm(_ state: InlineConfirmState) {
+        armReadyTask?.cancel()
+        frozenSnapshot = snapshot
+        inlineConfirmReady = false
+        inlineConfirm = state
+        let delay = max(0.28, NSEvent.doubleClickInterval)
+        armReadyTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            if !Task.isCancelled { self?.inlineConfirmReady = true }
+        }
+    }
+
+    func cancelConfirm() {
+        armReadyTask?.cancel()
+        inlineConfirm = nil
+        inlineConfirmReady = false
+        if frozenSnapshot != nil {
+            frozenSnapshot = nil
+            snapshot = appState.latest
+        }
+    }
+
+    func executeConfirm() {
+        guard inlineConfirmReady, let c = inlineConfirm else { return }
+        cancelConfirm()
+        c.onConfirm()
+    }
+
+    /// Returns true if Escape cancelled an active confirmation (so the panel stays open).
+    func cancelActiveConfirmation() -> Bool {
+        if inlineConfirm != nil { cancelConfirm(); return true }
+        if pending != nil { cancelPending(); return true }
+        return false
+    }
+
+    func quitGroup(_ group: AppGroup, force: Bool) {
+        let rows = group.processes
+        let name = group.name
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = force ? await actions.forceQuit(rows) : await actions.quit(rows)
+            show(toast: Self.message(for: outcome, name: name, forced: force))
+        }
+    }
+
+    func quitLeftovers(_ trees: [LeftoverTree], force: Bool = false) {
+        guard !trees.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            var goneCount = 0
+            var messages: [String] = []
+            for t in trees {
+                let outcome = await actions.quitTree(t.members, force: force)
+                if outcome == .gone { goneCount += 1 }
+                else { messages.append(Self.message(for: outcome, name: t.name, forced: force)) }
+            }
+            if messages.isEmpty {
+                let text = trees.count == 1 ? "\(trees[0].name) quit." : "Quit \(goneCount) leftover process\(goneCount == 1 ? "" : "es")."
+                show(toast: text)
+            } else {
+                show(toast: messages.joined(separator: "\n"))
+            }
+        }
     }
 
     func request(_ kind: PendingAction.Kind, _ groups: [AppGroup]) {

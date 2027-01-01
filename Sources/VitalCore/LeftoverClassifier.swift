@@ -1,0 +1,172 @@
+import Foundation
+
+/// Pure, evidence-tiered classifier for leftover background helper processes (orphaned MCP servers,
+/// detached browser/test workers, etc.). Never relies on `ppid == 1` alone.
+public final class LeftoverClassifier {
+    private struct SeenParent {
+        var ppid: Int32
+        var ownerName: String?
+    }
+
+    /// Observed non-PID-1 parents during this open session so we can prove when a parent actually exited.
+    private var observedParents: [ProcessKey: SeenParent] = [:]
+    /// Processes whose previously observed parent exited and which are now reparented to PID 1.
+    private var confirmedDetached: [ProcessKey: String?] = [:]
+
+    public static let minLikelyAgeSeconds: TimeInterval = 600          // 10 minutes
+    public static let minLikelyFootprintBytes: UInt64 = 32_000_000     // 32 MB
+
+    /// Known developer / agent helper executable or path markers.
+    public static let knownHelperMarkers: [String] = [
+        "mcp-server", "mcp_", "@modelcontextprotocol",
+        "playwright", "chromium", "chrome-headless", "chromedriver", "geckodriver",
+        "vitest", "jest", "esbuild", "tsx", "ts-node", "pytest", "uvicorn",
+        "next-server", "vite", "webpack", "parcel", "turbopack",
+        "swift-frontend", "sourcekit-lsp", "clangd", "rust-analyzer", "pyright", "eslint_d", "prettierd"
+    ]
+
+    /// Intentional long-lived background services and shells that must never be flagged as leftovers.
+    public static let managedServiceNames: Set<String> = [
+        "launchd", "kernel_task", "WindowServer", "loginwindow",
+        "ollama", "docker", "com.docker.backend", "orbstack", "colima", "limactl",
+        "postgres", "mysqld", "redis-server", "mongod", "nginx", "caddy",
+        "tmux", "screen", "ssh", "sshd", "ssh-agent", "tailscaled",
+        "zsh", "bash", "fish", "sh", "login", "cfprefsd", "distnoted"
+    ]
+
+    public init() {}
+
+    public func reset() {
+        observedParents.removeAll()
+        confirmedDetached.removeAll()
+    }
+
+    /// Classifies leftover process trees for the current user.
+    public func classify(
+        rows: [ProcessRow],
+        now: Date = Date(),
+        currentUID: UInt32 = getuid(),
+        selfPid: Int32 = getpid(),
+        launchdJobPIDs: Set<Int32> = []
+    ) -> [LeftoverTree] {
+        let tree = ProcessTree(rows)
+        let liveKeys = Set(rows.map(\.key))
+        observedParents = observedParents.filter { liveKeys.contains($0.key) }
+        confirmedDetached = confirmedDetached.filter { liveKeys.contains($0.key) }
+
+        // Live `.app` bundle roots so we never flag a helper whose owning app is still running.
+        var liveAppBundles = Set<String>()
+        for row in rows {
+            if let b = Grouping.bundlePath(of: row.path) { liveAppBundles.insert(b) }
+        }
+
+        // Update observed parent transitions: if a process had a non-PID-1 parent that is now gone and ppid == 1.
+        for row in rows {
+            guard let lin = row.lineage, lin.uid == currentUID else { continue }
+            if lin.ppid > 1 {
+                let ownerName = tree.byPid[lin.ppid]?.name
+                observedParents[row.key] = SeenParent(ppid: lin.ppid, ownerName: ownerName)
+            } else if lin.ppid == 1, let prev = observedParents[row.key], tree.byPid[prev.ppid] == nil {
+                confirmedDetached[row.key] = prev.ownerName
+            }
+        }
+
+        // Step 1: Identify candidate leftover roots.
+        var candidates: [(row: ProcessRow, confidence: LeftoverConfidence, reasons: [LeftoverReason], formerOwner: String?)] = []
+
+        for row in rows {
+            guard let lin = row.lineage else { continue }
+            guard lin.uid == currentUID else { continue }
+            guard !Protection.isProtected(pid: row.pid, name: row.name, selfPid: selfPid) else { continue }
+            guard !Self.isManagedService(row) else { continue }
+            guard !launchdJobPIDs.contains(row.pid) else { continue }
+
+            // Exclude processes belonging to a running `.app` bundle.
+            if let b = Grouping.bundlePath(of: row.path), liveAppBundles.contains(b) { continue }
+
+            let helper = Self.isKnownHelper(row)
+
+            // Tier 1: Confirmed — Vital observed its non-PID-1 parent exit and it detached to PID 1.
+            if lin.ppid == 1, let formerOwner = confirmedDetached[row.key] {
+                var reasons: [LeftoverReason] = [.parentExitObserved]
+                if helper { reasons.append(.knownHelper) }
+                if lin.pgid != row.pid && tree.byPid[lin.pgid] == nil { reasons.append(.groupLeaderGone) }
+                candidates.append((row, .confirmed, reasons, formerOwner))
+                continue
+            }
+
+            // Tier 2: Likely — strict multi-signal heuristic (never ppid == 1 alone).
+            guard lin.ppid == 1 else { continue }
+            guard helper else { continue }
+            guard lin.pgid != row.pid, tree.byPid[lin.pgid] == nil else { continue }
+            // If responsiblePid points to a still-running process, its owner is alive.
+            if let resp = row.responsiblePid, resp > 1, tree.byPid[resp] != nil { continue }
+            guard let startedAt = lin.startedAt, now.timeIntervalSince(startedAt) >= Self.minLikelyAgeSeconds else { continue }
+            guard row.footprintBytes >= Self.minLikelyFootprintBytes else { continue }
+
+            var reasons: [LeftoverReason] = [.groupLeaderGone, .knownHelper]
+            if row.responsiblePid != nil { reasons.append(.owningAppGone) }
+            candidates.append((row, .likely, reasons, nil))
+        }
+
+        // Step 2: Expand each root into its full subtree, avoiding nested duplicate roots.
+        let candidatePids = Set(candidates.map(\.row.pid))
+        var claimedKeys = Set<ProcessKey>()
+        var trees: [LeftoverTree] = []
+
+        // Prefer Confirmed over Likely, then larger footprint first.
+        let ordered = candidates.sorted { a, b in
+            if a.confidence != b.confidence { return a.confidence == .confirmed }
+            return a.row.footprintBytes > b.row.footprintBytes
+        }
+
+        for cand in ordered {
+            if claimedKeys.contains(cand.row.key) { continue }
+            // Skip if an ancestor is also a candidate root.
+            var ancestor = cand.row.lineage?.ppid ?? 0
+            var hasCandidateAncestor = false
+            var depth = 0
+            while ancestor > 1 && depth < 16 {
+                if candidatePids.contains(ancestor) { hasCandidateAncestor = true; break }
+                ancestor = tree.byPid[ancestor]?.lineage?.ppid ?? 0
+                depth += 1
+            }
+            if hasCandidateAncestor { continue }
+
+            let members = tree.subtree(rootPid: cand.row.pid).filter { !claimedKeys.contains($0.key) }
+            guard !members.isEmpty else { continue }
+            for m in members { claimedKeys.insert(m.key) }
+
+            let totalFootprint = members.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+            let totalCPU = members.reduce(0.0) { $0 + $1.cpuCores }
+            let isProtected = members.contains { Protection.isProtected(pid: $0.pid, name: $0.name, selfPid: selfPid) }
+
+            trees.append(LeftoverTree(
+                root: cand.row.key,
+                name: cand.row.name,
+                members: members,
+                formerOwner: cand.formerOwner,
+                confidence: cand.confidence,
+                reasons: cand.reasons,
+                footprintBytes: totalFootprint,
+                cpuCores: totalCPU,
+                isProtected: isProtected
+            ))
+        }
+
+        return trees.sorted { $0.footprintBytes > $1.footprintBytes }
+    }
+
+    public static func isKnownHelper(_ row: ProcessRow) -> Bool {
+        let lowerName = row.name.lowercased()
+        let lowerPath = row.path.lowercased()
+        return knownHelperMarkers.contains { lowerName.contains($0) || lowerPath.contains($0) }
+    }
+
+    public static func isManagedService(_ row: ProcessRow) -> Bool {
+        let lowerName = row.name.lowercased()
+        if managedServiceNames.contains(row.name) || managedServiceNames.contains(lowerName) { return true }
+        if row.path.hasPrefix("/System/") || row.path.hasPrefix("/usr/libexec/") || row.path.hasPrefix("/usr/sbin/") { return true }
+        return false
+    }
+}

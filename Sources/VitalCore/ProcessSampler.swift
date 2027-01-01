@@ -99,10 +99,11 @@ public final class ProcessSampler {
             }
             var resp: Int32?
             if let r = responsible?(pid), r > 0, r != pid { resp = r }
+            let lineage = Self.lineage(pid)
             rows.append(ProcessRow(key: key, name: info.name, path: info.path, responsiblePid: resp,
                                    cpuCores: cpu, footprintBytes: ri.ri_phys_footprint, watts: watts, wakeupsPerSec: wake,
                                    diskReadBytesPerSec: readRate, diskWriteBytesPerSec: writeRate,
-                                   diskWrittenTotal: ri.ri_diskio_byteswritten))
+                                   diskWrittenTotal: ri.ri_diskio_byteswritten, lineage: lineage))
         }
         previous = nextPrev
         infoCache = infoCache.filter { liveKeys.contains($0.key) }
@@ -119,5 +120,21 @@ public final class ProcessSampler {
         var buf = [CChar](repeating: 0, count: 64)
         proc_name(pid, &buf, UInt32(buf.count))
         return String(cString: buf)
+    }
+
+    private static func lineage(_ pid: pid_t) -> ProcessLineage? {
+        var bsd = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, expected)
+        guard rc == expected else { return nil }
+        let startSec = TimeInterval(bsd.pbi_start_tvsec) + TimeInterval(bsd.pbi_start_tvusec) / 1_000_000
+        let startedAt = startSec > 0 ? Date(timeIntervalSince1970: startSec) : nil
+        return ProcessLineage(
+            ppid: Int32(bsd.pbi_ppid),
+            pgid: Int32(bsd.pbi_pgid),
+            uid: bsd.pbi_uid,
+            startedAt: startedAt,
+            isStopped: Int32(bsd.pbi_status) == SSTOP
+        )
     }
 }

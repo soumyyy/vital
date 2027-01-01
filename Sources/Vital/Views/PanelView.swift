@@ -56,6 +56,11 @@ struct PanelView: View {
             model.onHeight?(panelHeight)
         }
         .panelBackground()
+        .overlayPreferenceValue(ConfirmAnchorKey.self) { anchors in
+            if let confirm = model.inlineConfirm {
+                ConfirmCalloutOverlay(confirm: confirm, anchors: anchors)
+            }
+        }
         .onChange(of: panelHeight, initial: true) { _, height in model.onHeight?(height) }
         .animation(.easeOut(duration: 0.15), value: model.pending?.id)
     }
@@ -92,10 +97,32 @@ struct StatusLine: View {
                 Spacer(minLength: 0)
             }
             if let g = culprit {
-                Button("Quit \(g.name)") { model.request(.quit, [g]) }
-                    .buttonStyle(PillButton(destructive: true, translucent: true)).lineLimit(1)
-                    .frame(width: 82, alignment: .trailing)
-                    .help("Quit \(g.name)")
+                InlineActionButton(
+                    model: model,
+                    id: "status:\(g.id)",
+                    label: "Quit \(g.name)",
+                    confirmLabel: "Confirm",
+                    title: "Quit \(g.name)?",
+                    detail: "Asks \(g.name) to quit cleanly.",
+                    destructive: true,
+                    translucent: true
+                ) { model.quitGroup(g, force: false) }
+                .frame(minWidth: 82, alignment: .trailing)
+                .help("Quit \(g.name)")
+            } else if model.tab == .memory, !model.confirmedLeftovers.isEmpty {
+                let confirmed = model.confirmedLeftovers
+                let bytes = confirmed.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+                InlineActionButton(
+                    model: model,
+                    id: "status:leftovers",
+                    label: "Quit \(confirmed.count)",
+                    confirmLabel: "Confirm",
+                    title: "Quit \(confirmed.count) leftover process\(confirmed.count == 1 ? "" : "es")?",
+                    detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
+                    destructive: true,
+                    translucent: true
+                ) { model.quitLeftovers(confirmed) }
+                .frame(minWidth: 74, alignment: .trailing)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

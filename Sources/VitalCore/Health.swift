@@ -123,6 +123,14 @@ public enum Health {
             let pressure = s.memory?.pressure ?? .normal
             let thrashing = isThrashing(pageInBytesPerSec: s.pageInBytesPerSec, swapUsedBytes: s.memory?.swapUsedBytes ?? 0)
             guard pressure != .normal || thrashing else { return nil }
+            let confirmed = s.leftovers.filter { $0.confidence == .confirmed && !$0.isProtected }
+            let confirmedBytes = confirmed.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+            if !confirmed.isEmpty && confirmedBytes >= 100_000_000 {
+                let countText = confirmed.count == 1 ? "1 leftover process is" : "\(confirmed.count) leftover processes are"
+                return make(pressure == .critical ? .critical : .warning,
+                            pressure == .critical ? "Memory is full" : "Memory is getting full",
+                            "\(countText) using \(Format.bytes(confirmedBytes, base: .binary)).")
+            }
             let app = top(.memory)
             if pressure == .critical {
                 return make(.critical, "Memory is full", app.map { "Quitting \($0.name) would free the most." }

@@ -4,8 +4,11 @@ import Darwin
 import VitalCore
 
 final class GlassPanel: NSPanel {
+    var onEscape: (() -> Void)?
     override var canBecomeKey: Bool { true }
-    override func cancelOperation(_ sender: Any?) { orderOut(nil) }
+    override func cancelOperation(_ sender: Any?) {
+        if let onEscape { onEscape() } else { orderOut(nil) }
+    }
 }
 
 @MainActor
@@ -32,6 +35,10 @@ final class PanelController {
         model.maxHeight = min(Self.size.height, visible - 16)
         model.minHeight = min(480, model.maxHeight)
         let panel = makePanel(model: model)
+        panel.onEscape = { [weak self, weak model] in
+            if model?.cancelActiveConfirmation() == true { return }
+            self?.close()
+        }
         self.panel = panel
         position(panel, below: button, height: model.maxHeight)
         model.onHeight = { [weak self] h in self?.resize(to: h) }

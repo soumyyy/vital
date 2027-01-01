@@ -1,0 +1,513 @@
+import Foundation
+import Darwin
+
+/// Safety & rebuildability classification shared by Storage UI, CLI (`vital clutter`), and cleanup.
+public enum ClutterSafety: String, Codable, Equatable, Sendable {
+    case safe       // Verified rebuildable / clean+merged, stale, no live process lock
+    case review     // Needs human inspection (unmerged/dirty/ignored secrets/recent)
+    case inUse      // Live process CWD or recent activity detected; locked
+    case manual     // Large re-downloadable model weights (explicit opt-in only)
+}
+
+public enum RebuildCost: String, Codable, Equatable, Sendable {
+    case localRebuild
+    case networkRedownload
+    case largeModelCache
+    case gitWorktree
+}
+
+public enum ClutterCategory: String, Codable, Equatable, Sendable, CaseIterable {
+    case worktree = "Stale worktrees"
+    case projectBuild = "Project build caches"
+    case globalCache = "Global dev caches"
+    case modelCache = "Model caches"
+}
+
+public struct ClutterItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var path: String
+    public var category: ClutterCategory
+    public var safety: ClutterSafety
+    public var rebuildCost: RebuildCost
+    public var estimatedBytes: UInt64       // upper-bound allocated bytes (hard-link deduplicated)
+    public var ageDays: Int?
+    public var detail: String               // e.g. "clean · merged · 9d", "in use", "re-download"
+    public var repoRoot: String?            // set for git worktrees
+    public var branch: String?              // set for git worktrees
+    public init(id: String, name: String, path: String, category: ClutterCategory, safety: ClutterSafety,
+                rebuildCost: RebuildCost, estimatedBytes: UInt64, ageDays: Int? = nil,
+                detail: String, repoRoot: String? = nil, branch: String? = nil) {
+        self.id = id; self.name = name; self.path = path; self.category = category; self.safety = safety
+        self.rebuildCost = rebuildCost; self.estimatedBytes = estimatedBytes; self.ageDays = ageDays
+        self.detail = detail; self.repoRoot = repoRoot; self.branch = branch
+    }
+}
+
+public struct ClutterReport: Codable, Equatable, Sendable {
+    public var generatedAt: Date
+    public var staleDays: Int
+    public var scannedRoots: [String]
+    public var items: [ClutterItem]
+    public var safeBytes: UInt64 { items.filter { $0.safety == .safe }.reduce(0) { $0 + $1.estimatedBytes } }
+    public var totalBytes: UInt64 { items.reduce(0) { $0 + $1.estimatedBytes } }
+    public init(generatedAt: Date = Date(), staleDays: Int = 7, scannedRoots: [String] = [], items: [ClutterItem] = []) {
+        self.generatedAt = generatedAt; self.staleDays = staleDays; self.scannedRoots = scannedRoots; self.items = items
+    }
+}
+
+/// Optional user configuration in `~/.config/vital/config.json`.
+public struct VitalConfig: Codable, Equatable, Sendable {
+    public var devRoots: [String]?
+    public var excludePaths: [String]?
+    public var staleDays: Int?
+    public init(devRoots: [String]? = nil, excludePaths: [String]? = nil, staleDays: Int? = nil) {
+        self.devRoots = devRoots; self.excludePaths = excludePaths; self.staleDays = staleDays
+    }
+
+    public static func defaultURL(home: String = NSHomeDirectory()) -> URL {
+        URL(fileURLWithPath: home).appendingPathComponent(".config/vital/config.json")
+    }
+
+    public static func load(home: String = NSHomeDirectory()) -> VitalConfig {
+        let url = defaultURL(home: home)
+        guard let data = try? Data(contentsOf: url),
+              let cfg = try? JSONDecoder().decode(VitalConfig.self, from: data) else {
+            return VitalConfig()
+        }
+        return cfg
+    }
+}
+
+/// Declarative cache & project-artifact rules. Adding a new ecosystem is a single entry here.
+public enum ClutterRegistry {
+    public struct GlobalRule: Sendable {
+        public var name: String
+        public var relativePaths: [String]
+        public var category: ClutterCategory
+        public var defaultSafety: ClutterSafety
+        public var rebuildCost: RebuildCost
+    }
+
+    public struct ProjectRule: Sendable {
+        public var dirName: String
+        public var requiredSiblings: [String]       // at least one must exist alongside `dirName`
+        public var requiresLockfile: Bool           // true for dependency installs like node_modules
+        public var rebuildCost: RebuildCost
+    }
+
+    public static let globalRules: [GlobalRule] = [
+        .init(name: "Xcode DerivedData", relativePaths: ["Library/Developer/Xcode/DerivedData"], category: .globalCache, defaultSafety: .safe, rebuildCost: .localRebuild),
+        .init(name: "CoreSimulator caches", relativePaths: ["Library/Developer/CoreSimulator/Caches"], category: .globalCache, defaultSafety: .safe, rebuildCost: .localRebuild),
+        .init(name: "SwiftPM cache", relativePaths: ["Library/Caches/org.swift.swiftpm"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "CocoaPods cache", relativePaths: ["Library/Caches/CocoaPods"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "npm cache", relativePaths: [".npm/_cacache"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "pnpm store", relativePaths: ["Library/pnpm/store", ".pnpm-store"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Yarn cache", relativePaths: ["Library/Caches/Yarn"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Bun install cache", relativePaths: [".bun/install/cache"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Playwright browsers", relativePaths: ["Library/Caches/ms-playwright"], category: .globalCache, defaultSafety: .review, rebuildCost: .networkRedownload),
+        .init(name: "Cypress cache", relativePaths: ["Library/Caches/Cypress"], category: .globalCache, defaultSafety: .review, rebuildCost: .networkRedownload),
+        .init(name: "pip cache", relativePaths: ["Library/Caches/pip"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "uv cache", relativePaths: [".cache/uv", "Library/Caches/uv"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Cargo registry cache", relativePaths: [".cargo/registry/cache"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Go build cache", relativePaths: ["Library/Caches/go-build"], category: .globalCache, defaultSafety: .safe, rebuildCost: .localRebuild),
+        .init(name: "Gradle caches", relativePaths: [".gradle/caches"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        .init(name: "Homebrew cache", relativePaths: ["Library/Caches/Homebrew"], category: .globalCache, defaultSafety: .safe, rebuildCost: .networkRedownload),
+        // Large AI model caches: always manual, never auto-selected
+        .init(name: "Hugging Face cache", relativePaths: [".cache/huggingface"], category: .modelCache, defaultSafety: .manual, rebuildCost: .largeModelCache),
+        .init(name: "PyTorch cache", relativePaths: [".cache/torch"], category: .modelCache, defaultSafety: .manual, rebuildCost: .largeModelCache),
+        .init(name: "Ollama models", relativePaths: [".ollama/models"], category: .modelCache, defaultSafety: .manual, rebuildCost: .largeModelCache),
+        .init(name: "LM Studio models", relativePaths: [".lmstudio/models"], category: .modelCache, defaultSafety: .manual, rebuildCost: .largeModelCache),
+    ]
+
+    public static let projectRules: [ProjectRule] = [
+        .init(dirName: ".build", requiredSiblings: ["Package.swift"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: "target", requiredSiblings: ["Cargo.toml"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: "node_modules", requiredSiblings: ["package.json"], requiresLockfile: true, rebuildCost: .networkRedownload),
+        .init(dirName: ".next", requiredSiblings: ["package.json"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".nuxt", requiredSiblings: ["package.json"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".turbo", requiredSiblings: ["package.json"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".vite", requiredSiblings: ["package.json"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".svelte-kit", requiredSiblings: ["package.json"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".venv", requiredSiblings: ["pyproject.toml", "requirements.txt"], requiresLockfile: false, rebuildCost: .networkRedownload),
+        .init(dirName: ".pytest_cache", requiredSiblings: ["pyproject.toml", "requirements.txt"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: "Pods", requiredSiblings: ["Podfile"], requiresLockfile: false, rebuildCost: .networkRedownload),
+        .init(dirName: ".gradle", requiredSiblings: ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: "_build", requiredSiblings: ["mix.exs"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: ".dart_tool", requiredSiblings: ["pubspec.yaml"], requiresLockfile: false, rebuildCost: .localRebuild),
+        .init(dirName: "zig-cache", requiredSiblings: ["build.zig"], requiresLockfile: false, rebuildCost: .localRebuild),
+    ]
+
+    public static let jsLockfiles = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"]
+
+    /// Known non-TCC developer roots scanned by default when present (never Documents/Desktop/Downloads).
+    public static func defaultDevRoots(home: String = NSHomeDirectory()) -> [String] {
+        let candidates = ["Developer", "Projects", "Code", "src", "workspace", ".claude/worktrees", ".codex", ".t3"]
+            .map { home + "/" + $0 }
+        return candidates.filter { FileManager.default.fileExists(atPath: $0) }
+    }
+}
+
+/// Reads current working directories of live current-user processes via `PROC_PIDVNODEPATHINFO`.
+public enum ProcessCWD {
+    public static func activeDirectories() -> Set<String> {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        let count = max(0, min(pids.count, Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))))
+        var out = Set<String>()
+        for pid in pids.prefix(count) where pid > 0 {
+            if let cwd = cwd(of: pid), cwd != "/" {
+                out.insert(cwd)
+            }
+        }
+        return out
+    }
+
+    public static func cwd(of pid: pid_t) -> String? {
+        var vpi = proc_vnodepathinfo()
+        let expected = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let rc = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, expected)
+        guard rc == expected else { return nil }
+        return withUnsafePointer(to: vpi.pvi_cdir.vip_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                let s = String(cString: $0)
+                return s.isEmpty ? nil : s
+            }
+        }
+    }
+
+    public static func isPathActive(_ path: String, activeCWDs: Set<String>) -> Bool {
+        let norm = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let prefix = norm + "/"
+        return activeCWDs.contains { $0 == norm || $0.hasPrefix(prefix) }
+    }
+}
+
+/// Read-only auditor for rebuildable caches and stale Git worktrees.
+public enum ClutterAudit {
+    public static let minItemBytes: UInt64 = 10_000_000   // 10 MB floor to keep output quiet
+
+    public static func scan(
+        home: String = NSHomeDirectory(),
+        devRoots: [String]? = nil,
+        excludePaths: Set<String> = [],
+        staleDays: Int = 7,
+        minBytes: UInt64 = minItemBytes,
+        includeGlobalCaches: Bool = true,
+        activeCWDs: Set<String>? = nil,
+        now: Date = Date()
+    ) -> ClutterReport {
+        let cfg = VitalConfig.load(home: home)
+        let effectiveStale = staleDays > 0 ? staleDays : (cfg.staleDays ?? 7)
+        let roots = devRoots ?? cfg.devRoots ?? ClutterRegistry.defaultDevRoots(home: home)
+        let excluded = excludePaths.union(cfg.excludePaths ?? [])
+        let liveCWDs = activeCWDs ?? ProcessCWD.activeDirectories()
+
+        var items: [ClutterItem] = []
+
+        if includeGlobalCaches {
+            items.append(contentsOf: scanGlobalCaches(home: home, excluded: excluded, activeCWDs: liveCWDs, minBytes: minBytes, now: now))
+        }
+
+        let (projectItems, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
+                                                    staleDays: effectiveStale, minBytes: minBytes, now: now)
+        items.append(contentsOf: projectItems)
+        items.append(contentsOf: scanWorktrees(repoRoots: gitRepos, excluded: excluded, activeCWDs: liveCWDs,
+                                               staleDays: effectiveStale, minBytes: minBytes, now: now))
+
+        items.sort { $0.estimatedBytes > $1.estimatedBytes }
+        return ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: items)
+    }
+
+    // MARK: global caches
+
+    static func scanGlobalCaches(home: String, excluded: Set<String>, activeCWDs: Set<String>,
+                                 minBytes: UInt64, now: Date) -> [ClutterItem] {
+        var out: [ClutterItem] = []
+        let fm = FileManager.default
+        for rule in ClutterRegistry.globalRules {
+            for rel in rule.relativePaths {
+                let path = home + "/" + rel
+                guard !excluded.contains(path), fm.fileExists(atPath: path) else { continue }
+                let bytes = allocatedBytes(at: path)
+                guard bytes >= minBytes else { continue }
+                let age = ageInDays(of: path, now: now)
+                let active = ProcessCWD.isPathActive(path, activeCWDs: activeCWDs)
+                let safety: ClutterSafety = active ? .inUse : rule.defaultSafety
+                let detail: String
+                switch safety {
+                case .inUse: detail = "in use"
+                case .manual: detail = "re-download · manual"
+                case .review: detail = age.map { "review · \($0)d" } ?? "review"
+                case .safe: detail = rule.rebuildCost == .localRebuild ? "local rebuild" : "re-downloadable"
+                }
+                out.append(ClutterItem(
+                    id: "global:\(path)", name: rule.name, path: path,
+                    category: rule.category, safety: safety, rebuildCost: rule.rebuildCost,
+                    estimatedBytes: bytes, ageDays: age, detail: detail
+                ))
+            }
+        }
+        return out
+    }
+
+    // MARK: per-repo project build artifacts
+
+    static func scanDevRoots(roots: [String], excluded: Set<String>, activeCWDs: Set<String>,
+                             staleDays: Int, minBytes: UInt64, now: Date) -> ([ClutterItem], [String]) {
+        var items: [ClutterItem] = []
+        var gitRepos: [String] = []
+        var seenRepos = Set<String>()
+        var seenArtifacts = Set<String>()
+        let fm = FileManager.default
+        let ruleByDir = Dictionary(uniqueKeysWithValues: ClutterRegistry.projectRules.map { ($0.dirName, $0) })
+
+        func walkDir(_ dir: String, depth: Int) {
+            guard depth <= 3, !excluded.contains(dir) else { return }
+            guard let kids = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            let kidSet = Set(kids)
+
+            if kidSet.contains(".git") {
+                let gitPath = dir + "/.git"
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: gitPath, isDirectory: &isDir), isDir.boolValue, seenRepos.insert(dir).inserted {
+                    gitRepos.append(dir)
+                }
+            }
+
+            // Match verified project artifacts in this directory.
+            for (dirName, rule) in ruleByDir where kidSet.contains(dirName) {
+                guard rule.requiredSiblings.contains(where: { kidSet.contains($0) }) else { continue }
+                if rule.requiresLockfile && !ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) }) { continue }
+                let artifactPath = dir + "/" + dirName
+                guard !excluded.contains(artifactPath), seenArtifacts.insert(artifactPath).inserted else { continue }
+                let bytes = allocatedBytes(at: artifactPath)
+                guard bytes >= minBytes else { continue }
+                let age = ageInDays(of: artifactPath, now: now) ?? 0
+                let active = ProcessCWD.isPathActive(dir, activeCWDs: activeCWDs)
+                let safety: ClutterSafety
+                let detail: String
+                if active {
+                    safety = .inUse; detail = "in use"
+                } else if age >= staleDays {
+                    safety = .safe; detail = "\(age)d idle"
+                } else {
+                    safety = .review; detail = "recent · \(age)d"
+                }
+                let repoName = (dir as NSString).lastPathComponent
+                items.append(ClutterItem(
+                    id: "artifact:\(artifactPath)", name: "\(repoName) / \(dirName)", path: artifactPath,
+                    category: .projectBuild, safety: safety, rebuildCost: rule.rebuildCost,
+                    estimatedBytes: bytes, ageDays: age, detail: detail, repoRoot: dir
+                ))
+            }
+
+            guard depth < 3 else { return }
+            for kid in kids {
+                if kid.hasPrefix(".") || ruleByDir[kid] != nil { continue }
+                let sub = dir + "/" + kid
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: sub, isDirectory: &isDir), isDir.boolValue {
+                    // Never follow symlinks out of the dev root.
+                    if let attrs = try? fm.attributesOfItem(atPath: sub),
+                       (attrs[.type] as? FileAttributeType) == .typeSymbolicLink { continue }
+                    walkDir(sub, depth: depth + 1)
+                }
+            }
+        }
+
+        for root in roots { walkDir(root, depth: 0) }
+        return (items, gitRepos)
+    }
+
+    // MARK: Git worktrees (safe against core.fsmonitor & ignored secrets)
+
+    public static func hasGitTools() -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/git")
+            || fm.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/git")
+            || fm.fileExists(atPath: "/opt/homebrew/bin/git")
+    }
+
+    static func scanWorktrees(repoRoots: [String], excluded: Set<String>, activeCWDs: Set<String>,
+                              staleDays: Int, minBytes: UInt64, now: Date) -> [ClutterItem] {
+        guard hasGitTools() else { return [] }
+        var items: [ClutterItem] = []
+        var seen = Set<String>()
+
+        for repo in repoRoots {
+            guard let raw = runGit(["worktree", "list", "--porcelain", "-z"], in: repo) else { continue }
+            let entries = parseWorktreePorcelainZ(raw)
+            // First entry in `git worktree list` is the main worktree; only inspect linked worktrees.
+            for wt in entries.dropFirst() {
+                guard !wt.path.isEmpty, !excluded.contains(wt.path), seen.insert(wt.path).inserted else { continue }
+                guard FileManager.default.fileExists(atPath: wt.path) else { continue }
+                let bytes = allocatedBytes(at: wt.path)
+                guard bytes >= minBytes else { continue }
+
+                let age = ageInDays(of: wt.path, now: now) ?? 0
+                let active = ProcessCWD.isPathActive(wt.path, activeCWDs: activeCWDs)
+                let inspection = inspectWorktreeSafety(wt: wt, repo: repo)
+
+                let safety: ClutterSafety
+                let detail: String
+                if active {
+                    safety = .inUse; detail = "in use"
+                } else if wt.locked {
+                    safety = .inUse; detail = "git locked"
+                } else if inspection.isCleanAndSafe && inspection.isMerged && age >= staleDays {
+                    safety = .safe; detail = "clean · merged · \(age)d"
+                } else {
+                    safety = .review
+                    detail = inspection.reason + (age > 0 ? " · \(age)d" : "")
+                }
+                items.append(ClutterItem(
+                    id: "worktree:\(wt.path)",
+                    name: (wt.path as NSString).lastPathComponent,
+                    path: wt.path,
+                    category: .worktree,
+                    safety: safety,
+                    rebuildCost: .gitWorktree,
+                    estimatedBytes: bytes,
+                    ageDays: age,
+                    detail: detail,
+                    repoRoot: repo,
+                    branch: wt.branch
+                ))
+            }
+        }
+        return items
+    }
+
+    public struct WorktreeEntry: Equatable, Sendable {
+        public var path: String
+        public var head: String?
+        public var branch: String?
+        public var locked: Bool
+    }
+
+    public static func parseWorktreePorcelainZ(_ data: Data) -> [WorktreeEntry] {
+        let tokens = data.split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        var out: [WorktreeEntry] = []
+        var cur: WorktreeEntry?
+        for tok in tokens {
+            if tok.isEmpty {
+                if let c = cur { out.append(c); cur = nil }
+                continue
+            }
+            if tok.hasPrefix("worktree ") {
+                if let c = cur { out.append(c) }
+                cur = WorktreeEntry(path: String(tok.dropFirst(9)), head: nil, branch: nil, locked: false)
+            } else if tok.hasPrefix("HEAD ") {
+                cur?.head = String(tok.dropFirst(5))
+            } else if tok.hasPrefix("branch ") {
+                let ref = String(tok.dropFirst(7))
+                cur?.branch = ref.hasPrefix("refs/heads/") ? String(ref.dropFirst(11)) : ref
+            } else if tok == "locked" || tok.hasPrefix("locked ") {
+                cur?.locked = true
+            }
+        }
+        if let c = cur { out.append(c) }
+        return out
+    }
+
+    private struct WorktreeSafetyResult {
+        var isCleanAndSafe: Bool
+        var isMerged: Bool
+        var reason: String
+    }
+
+    private static let safeIgnoredPrefixes = [
+        "node_modules/", ".build/", "target/", ".next/", ".nuxt/", ".turbo/", ".vite/",
+        ".venv/", "venv/", "__pycache__/", ".pytest_cache/", "Pods/", ".gradle/", "dist/", "build/", ".swiftpm/"
+    ]
+
+    private static func inspectWorktreeSafety(wt: WorktreeEntry, repo: String) -> WorktreeSafetyResult {
+        guard let statusData = runGit(["status", "--porcelain", "--ignored=matching", "-z"], in: wt.path) else {
+            return .init(isCleanAndSafe: false, isMerged: false, reason: "status unreadable")
+        }
+        let entries = statusData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        var hasDirty = false
+        var hasUntracked = false
+        var hasSensitiveIgnored = false
+        for line in entries where line.count >= 4 {
+            let code = String(line.prefix(2))
+            let rel = String(line.dropFirst(3))
+            if code == "!!" {
+                if !safeIgnoredPrefixes.contains(where: { rel == String($0.dropLast()) || rel.hasPrefix($0) }) {
+                    hasSensitiveIgnored = true
+                }
+            } else if code == "??" {
+                hasUntracked = true
+            } else {
+                hasDirty = true
+            }
+        }
+        if hasDirty { return .init(isCleanAndSafe: false, isMerged: false, reason: "uncommitted changes") }
+        if hasUntracked { return .init(isCleanAndSafe: false, isMerged: false, reason: "untracked files") }
+        if hasSensitiveIgnored { return .init(isCleanAndSafe: false, isMerged: false, reason: "ignored local files") }
+
+        // Check if HEAD is reachable from another branch (never strand a detached or unmerged commit).
+        guard let head = wt.head, !head.isEmpty,
+              let branchesData = runGit(["branch", "--contains", head, "--format=%(refname:short)"], in: repo) else {
+            return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
+        }
+        let branches = String(decoding: branchesData, as: UTF8.self)
+            .split(separator: "\n").map(String.init)
+            .filter { !$0.isEmpty && $0 != wt.branch }
+        if branches.isEmpty {
+            return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
+        }
+        return .init(isCleanAndSafe: true, isMerged: true, reason: "clean")
+    }
+
+    /// Runs git with `core.fsmonitor=false` so untrusted repos can never execute hooks during inspection.
+    static func runGit(_ args: [String], in directory: String) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] + args
+        p.currentDirectoryURL = URL(fileURLWithPath: directory)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return p.terminationStatus == 0 ? data : nil
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: filesystem helpers
+
+    /// Allocated disk blocks deduplicating hard links by `(st_dev, st_ino)`.
+    public static func allocatedBytes(at path: String) -> UInt64 {
+        guard let cpath = strdup(path) else { return 0 }
+        defer { free(cpath) }
+        var argv: [UnsafeMutablePointer<CChar>?] = [cpath, nil]
+        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
+        defer { fts_close(fts) }
+
+        struct Inode: Hashable { var dev: dev_t; var ino: ino_t }
+        var seenHardLinks = Set<Inode>()
+        var total: UInt64 = 0
+
+        while let ent = fts_read(fts) {
+            let info = Int32(ent.pointee.fts_info)
+            guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE || info == FTS_DEFAULT || info == FTS_D,
+                  let st = ent.pointee.fts_statp else { continue }
+            if info == FTS_F && st.pointee.st_nlink > 1 {
+                if !seenHardLinks.insert(Inode(dev: st.pointee.st_dev, ino: st.pointee.st_ino)).inserted { continue }
+            }
+            total &+= UInt64(max(0, st.pointee.st_blocks)) * 512
+        }
+        return total
+    }
+
+    static func ageInDays(of path: String, now: Date) -> Int? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let mod = attrs[.modificationDate] as? Date else { return nil }
+        return max(0, Int(now.timeIntervalSince(mod) / 86_400))
+    }
+}

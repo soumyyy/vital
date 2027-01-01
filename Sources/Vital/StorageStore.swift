@@ -12,8 +12,11 @@ final class StorageStore: ObservableObject {
     @Published private(set) var startedAt: Date?
     @Published private(set) var capacity: StorageReading?
     @Published private(set) var fullDiskAccess: Bool?
+    @Published private(set) var clutter: ClutterReport?
+    @Published private(set) var scanningClutter = false
 
     private var generation = 0
+    private var clutterGeneration = 0
     private var cancelFlag: AtomicFlag?
     private let names = StorageSampler.defaultDefinitions().map(\.name)
     private static let consentKey = "vital.storage.consented"
@@ -28,6 +31,7 @@ final class StorageStore: ObservableObject {
     /// Called when the Storage tab is shown. Starts or resumes a scan unless the cache is fresh.
     func ensureFresh(busy: Bool) {
         capacity = StorageSampler.capacity() ?? capacity
+        ensureClutterFresh(busy: busy)
         guard !scanning else { return }
         breakdown = (breakdown ?? .waiting(names: names)).marking(skipped: Set(split.skipped))
         let toScan = StorageCache.namesToScan(cached: breakdown, allNames: eligibleNames, now: Date())
@@ -37,9 +41,36 @@ final class StorageStore: ObservableObject {
     /// Throws away the cache and scans everything again.
     func rescan(busy: Bool) {
         capacity = StorageSampler.capacity() ?? capacity
+        rescanClutter(busy: busy)
         stop()
         breakdown = (breakdown ?? .waiting(names: names)).marking(skipped: Set(split.skipped))
         start(eligibleNames, busy: busy)
+    }
+
+    func ensureClutterFresh(busy: Bool) {
+        if scanningClutter { return }
+        if let c = clutter, Date().timeIntervalSince(c.generatedAt) < StorageCache.freshFor { return }
+        rescanClutter(busy: busy)
+    }
+
+    func rescanClutter(busy: Bool) {
+        clutterGeneration += 1
+        let gen = clutterGeneration
+        scanningClutter = true
+        let qos: QualityOfService = busy ? .background : .utility
+        let thread = Thread { [weak self] in
+            let report = ClutterAudit.scan()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.clutterGeneration == gen else { return }
+                    self.clutter = report
+                    self.scanningClutter = false
+                }
+            }
+        }
+        thread.qualityOfService = qos
+        thread.name = "Vital clutter audit"
+        thread.start()
     }
 
     /// The user chose to include a personal folder (Documents, Downloads, Photos...). macOS may now ask once.

@@ -317,7 +317,13 @@ struct StorageBreakdownView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let capacity = store.capacity ?? model.snapshot.storage {
-                StorageCapacityCard(reading: capacity)
+                StorageCapacityCard(reading: capacity, reclaimableBytes: store.clutter?.safeBytes ?? 0)
+            }
+            if let report = store.clutter, !report.items.isEmpty {
+                SectionLabel(title: "Reclaimable") {
+                    Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
+                }
+                ReclaimableCard(model: model, report: report)
             }
             SectionLabel(title: "Folders on this Mac") { ScanProgress(store: store) }
             if let b = store.breakdown {
@@ -358,6 +364,7 @@ struct StorageBreakdownView: View {
 /// Capacity comes from macOS, independently of the partial folder scan below.
 struct StorageCapacityCard: View {
     let reading: StorageReading
+    var reclaimableBytes: UInt64 = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -369,7 +376,8 @@ struct StorageCapacityCard: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(Format.bytes(reading.availableBytes, base: .decimal)).font(Typo.large).monospacedDigit()
-                Text("available").font(Typo.small).foregroundStyle(.secondary)
+                Text(reclaimableBytes > 0 ? "available · \(Format.bytes(reclaimableBytes, base: .decimal)) rebuildable" : "available")
+                    .font(Typo.small).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer()
             }
             Meter(fraction: reading.usedFraction, level: Health.storage(usedFraction: reading.usedFraction))
@@ -389,6 +397,89 @@ struct StorageCapacityCard: View {
         }
         .card()
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Collapsed-by-default rebuildable caches & stale worktrees grouped by category.
+struct ReclaimableCard: View {
+    @ObservedObject var model: PanelModel
+    let report: ClutterReport
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(ClutterCategory.allCases, id: \.self) { cat in
+                let items = report.items.filter { $0.category == cat }
+                if !items.isEmpty {
+                    ClutterCategoryRow(model: model, category: cat, items: items)
+                }
+            }
+        }
+        .card()
+    }
+}
+
+struct ClutterCategoryRow: View {
+    @ObservedObject var model: PanelModel
+    let category: ClutterCategory
+    let items: [ClutterItem]
+
+    private var rowID: String { "clutter:\(category.rawValue)" }
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+    private var totalBytes: UInt64 { items.reduce(0) { $0 + $1.estimatedBytes } }
+    private var safeCount: Int { items.filter { $0.safety == .safe }.count }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(category.rawValue).font(Typo.mediumBold)
+                        .foregroundStyle(category == .modelCache ? .secondary : .primary)
+                    Text(subtitle).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(Format.bytes(totalBytes, base: .decimal)).font(Typo.medium).monospacedDigit()
+                        .foregroundStyle(category == .modelCache ? .secondary : .primary)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(items.prefix(8)) { item in
+                        HStack(spacing: 6) {
+                            Text(item.name).lineLimit(1)
+                                .foregroundStyle(item.safety == .inUse ? .tertiary : .primary)
+                            Text(item.safety == .inUse ? "🔒 in use" : item.detail)
+                                .font(.system(size: 10)).foregroundStyle(item.safety == .manual ? Palette.orange : .secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(Format.bytes(item.estimatedBytes, base: .decimal)).monospacedDigit()
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                            }
+                            .buttonStyle(.plain).help("Reveal in Finder")
+                        }
+                    }
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 12).padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var subtitle: String {
+        if category == .modelCache { return "re-download" }
+        if safeCount > 0 { return "\(safeCount) safe" }
+        return "\(items.count) \(items.count == 1 ? "item" : "items")"
     }
 }
 

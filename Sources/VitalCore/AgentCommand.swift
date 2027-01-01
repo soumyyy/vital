@@ -5,6 +5,10 @@ import Foundation
 public struct AgentCommand: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case status
+        case budget
+        case ports
+        case clutter(staleDays: Int)
+        case skill(install: Bool, force: Bool)
         case apps(by: RankMetric, limit: Int, processes: Bool)
         case history(metric: HistoryMetric, window: TimeInterval)
         case help
@@ -25,7 +29,7 @@ public struct AgentCommand: Equatable, Sendable {
         }
     }
 
-    public static let commandNames = ["status", "apps", "history", "help", "version"]
+    public static let commandNames = ["status", "budget", "ports", "clutter", "skill", "apps", "history", "help", "version"]
 
     /// True when the first argument names a command, or the program was started as `vital` (the lowercase link that
     /// Homebrew installs), so a typo there prints usage instead of opening the menu bar app. A normal launch never lands here.
@@ -41,6 +45,7 @@ public struct AgentCommand: Equatable, Sendable {
         var json = false
         var by: RankMetric = .cpu, limit = 10, processes = false
         var metric: HistoryMetric = .cpu, window: TimeInterval = 3600
+        var staleDays = 7, force = false
         var positional: [String] = []
 
         func value(_ option: String, _ inline: String?) throws -> String {
@@ -67,6 +72,11 @@ public struct AgentCommand: Equatable, Sendable {
                 let v = try value(option, inline)
                 guard let w = parseWindow(v) else { throw ParseError.badValue(option: option, value: v) }
                 window = w
+            case "--stale" where name == "clutter":
+                let v = try value(option, inline)
+                guard let d = parseDays(v) else { throw ParseError.badValue(option: option, value: v) }
+                staleDays = d
+            case "--force" where name == "skill": force = true
             case let o where o.hasPrefix("-"): throw ParseError.unknownOption(o)
             default: positional.append(arg)
             }
@@ -74,6 +84,13 @@ public struct AgentCommand: Equatable, Sendable {
 
         switch name {
         case "status": return AgentCommand(kind: .status, json: json)
+        case "budget": return AgentCommand(kind: .budget, json: json)
+        case "ports": return AgentCommand(kind: .ports, json: json)
+        case "clutter": return AgentCommand(kind: .clutter(staleDays: staleDays), json: json)
+        case "skill":
+            let sub = positional.first ?? "print"
+            guard sub == "install" || sub == "print" else { throw ParseError.badValue(option: "action", value: sub) }
+            return AgentCommand(kind: .skill(install: sub == "install", force: force), json: json)
         case "apps": return AgentCommand(kind: .apps(by: by, limit: limit, processes: processes), json: json)
         case "history":
             if let m = positional.first {
@@ -94,11 +111,22 @@ public struct AgentCommand: Equatable, Sendable {
         return (300...86_400).contains(seconds) ? seconds : nil
     }
 
+    /// "7d", "14d", or plain integer days ("7"), 1..365.
+    public static func parseDays(_ text: String) -> Int? {
+        let stripped = text.hasSuffix("d") ? String(text.dropLast()) : text
+        guard let n = Int(stripped), (1...365).contains(n) else { return nil }
+        return n
+    }
+
     public static let usage = """
     vital: what your Mac is doing, as text or JSON. Read-only.
 
     Usage:
       vital status [--json]                          CPU, memory, storage, heat, fans, network, battery
+      vital budget [--json]                          Pre-flight headroom (RAM pressure, swap, parallelism)
+      vital ports [--json]                           Listening local TCP ports and owning processes
+      vital clutter [--stale 7d] [--json]            Rebuildable dev caches and stale git worktrees
+      vital skill [install [--force] | print]        Install or print SKILL.md for coding agents
       vital apps [--by cpu|memory|power|disk]        Apps ranked by one vital, helpers included
                  [-n 10] [--processes] [--json]
       vital history [cpu|memory|heat|down|up]        The last hours, from the 24 hour record

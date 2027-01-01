@@ -12,6 +12,7 @@ struct SectionLabel<Trailing: View>: View {
             trailing.font(Typo.small).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 4)
+        .padding(.top, 6)
     }
 }
 
@@ -65,7 +66,9 @@ struct BreakdownView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.leading, 30).padding(.vertical, 6)
                     }
-                    if let system { GroupRow(model: model, group: system) }      // macOS itself: last, and quieter
+                    if let system, (model.tab == .memory ? system.footprintBytes > 0 : system.cpuCores >= 0.005) {
+                        GroupRow(model: model, group: system)
+                    }
                 }
                 .card()
             }
@@ -93,18 +96,21 @@ struct GroupRow: View {
                         Image(nsImage: model.icon(for: group)).resizable().frame(width: 20, height: 20)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 6) {
-                            Text(group.name).font(Typo.mediumBold).lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(group.name).font(Typo.mediumBold).lineLimit(1).layoutPriority(1)
                                 .foregroundStyle(group.isAggregate ? .secondary : .primary)
                             if model.tab == .memory, let rate = group.maxGrowthBytesPerMinute {
                                 Text("+\(Format.bytes(UInt64(rate), base: .binary))/m")
                                     .font(Typo.small).foregroundStyle(Palette.orange).lineLimit(1).fixedSize()
-                            } else if let label = processLabel {
-                                Text(label).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                            } else if !group.isAggregate && group.processes.count > 1 {
+                                Text("×\(group.processes.count)")
+                                    .font(Typo.small).foregroundStyle(.tertiary).monospacedDigit().fixedSize()
+                                    .accessibilityLabel("\(group.processes.count) processes")
                             }
                         }
                         if hung { Text("Not responding").font(Typo.small).foregroundStyle(Palette.red) }
                     }
+                    .layoutPriority(1)
                     Spacer(minLength: 4)
                     Text(value).font(Typo.medium).monospacedDigit()
                         .foregroundStyle(group.isAggregate ? .secondary : .primary)
@@ -281,17 +287,24 @@ struct AgentTreeRow: View {
                 if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: tree.kind == .localAI ? "cpu" : (tree.kind == .mcpServer ? "plug" : "sparkles"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(tree.kind == .localAI ? Palette.blue : Color.primary.opacity(0.75))
-                        .frame(width: 20, height: 20)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.08)))
-                    HStack(spacing: 6) {
+                    if let rootPath = tree.members.first?.path, let bundle = Grouping.bundlePath(of: rootPath) {
+                        Image(nsImage: PanelModel.thumbnail(of: NSWorkspace.shared.icon(forFile: bundle)))
+                            .resizable().frame(width: 20, height: 20)
+                    } else {
+                        Image(systemName: tree.kind == .localAI ? "cpu" : (tree.kind == .mcpServer ? "powerplug" : "sparkles"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(tree.kind == .localAI ? Palette.blue : Color.primary.opacity(0.75))
+                            .frame(width: 20, height: 20)
+                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.08)))
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(tree.name).font(Typo.mediumBold).lineLimit(1)
                         if !metaText.isEmpty {
-                            Text(metaText).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1)
+                            Text(metaText).font(Typo.small).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
                         }
                     }
+                    .layoutPriority(1)
                     Spacer(minLength: 4)
                     Text(Format.bytes(tree.footprintBytes, base: .binary)).font(Typo.medium).monospacedDigit()
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
@@ -513,33 +526,26 @@ struct StorageCapacityCard: View {
     var reclaimableBytes: UInt64 = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Mac storage").font(Typo.mediumBold)
                 Spacer()
-                Text("\(Format.bytes(reading.totalBytes, base: .decimal)) total")
-                    .font(Typo.small).foregroundStyle(.secondary).monospacedDigit()
+                Button("Settings…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.Storage")!)
+                }
+                .buttonStyle(.plain)
+                .font(Typo.small).foregroundStyle(.secondary)
+                .help("Open macOS Storage settings")
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(Format.bytes(reading.availableBytes, base: .decimal)).font(Typo.large).monospacedDigit()
-                Text(reclaimableBytes > 0 ? "available · \(Format.bytes(reclaimableBytes, base: .decimal)) rebuildable" : "available")
-                    .font(Typo.small).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                Text("available of \(Format.bytes(reading.totalBytes, base: .decimal))")
+                    .font(Typo.small).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
             }
             Meter(fraction: reading.usedFraction, level: Health.storage(usedFraction: reading.usedFraction))
                 .frame(height: 6)
-            HStack {
-                Text("\(Format.bytes(reading.usedBytes, base: .decimal)) used")
-                Spacer()
-                Text("\(Format.percent(reading.usedFraction)) full")
-            }
-            .font(Typo.small).foregroundStyle(.secondary).monospacedDigit()
-            Text("Startup disk · Available includes space macOS can reclaim.")
-                .font(Typo.small).foregroundStyle(.secondary)
-            Button("Open macOS Storage…") {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.Storage")!)
-            }
-            .buttonStyle(PillButton())
+                .help("Startup disk · Available includes space macOS can reclaim.")
         }
         .card()
         .accessibilityElement(children: .contain)
@@ -600,11 +606,16 @@ struct ClutterCategoryRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(items) { item in
                         HStack(spacing: 6) {
-                            Text(item.name).lineLimit(1)
+                            Text(item.name).lineLimit(1).layoutPriority(1)
                                 .foregroundStyle(item.safety == .inUse ? .tertiary : .primary)
-                            Text(item.safety == .inUse ? "🔒 in use" : item.detail)
-                                .font(.system(size: 10)).foregroundStyle(item.safety == .manual ? Palette.orange : .secondary)
-                                .lineLimit(1)
+                            if item.safety == .inUse {
+                                Label("in use", systemImage: "lock.fill")
+                                    .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
+                            } else {
+                                Text(item.detail)
+                                    .font(.system(size: 10)).foregroundStyle(item.safety == .manual ? Palette.orange : .secondary)
+                                    .lineLimit(1)
+                            }
                             Spacer(minLength: 4)
                             Text(Format.bytes(item.estimatedBytes, base: .decimal)).monospacedDigit()
                             Button {
@@ -628,8 +639,8 @@ struct ClutterCategoryRow: View {
                                 confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
                                 title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
                                 detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
-                                destructive: true,
-                                translucent: true
+                                destructive: isWT,
+                                translucent: isWT
                             ) { model.cleanClutterItems(safeItems) }
                         }
                         .padding(.top, 3)
@@ -724,12 +735,9 @@ struct CategoryRow: View {
     @ViewBuilder private var value: some View {
         switch category.status {
         case .waiting:
-            Text("Waiting").font(Typo.small).foregroundStyle(.tertiary)
+            Text("—").font(Typo.small).foregroundStyle(.tertiary)
         case .scanning:
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini)
-                Text(Format.bytes(category.bytes, base: .decimal) + "…").font(Typo.medium).foregroundStyle(.secondary).monospacedDigit()
-            }
+            Text(Format.bytes(category.bytes, base: .decimal) + "…").font(Typo.medium).foregroundStyle(.secondary).monospacedDigit()
         case .skipped:
             Button("Scan") { model.storage.allow(category.name, busy: model.snapshot.band != .calm) }
                 .buttonStyle(PillButton())

@@ -4,6 +4,8 @@ import VitalCore
 /// CPU, Memory, Storage, Heat, and (adaptively) Agents: one number each. The tiles are also the selector for the list below.
 struct VitalTiles: View {
     @ObservedObject var model: PanelModel
+    @Namespace private var tileSelection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let tabs = model.visibleTabs
@@ -17,6 +19,7 @@ struct VitalTiles: View {
             HStack(spacing: gap) {
                 ForEach(tabs) { tab in tile(tab, width: width, compact: compact) }
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: model.tab)
         }
         .frame(height: 68)
     }
@@ -39,12 +42,14 @@ struct VitalTiles: View {
                     .frame(height: 24, alignment: .leading)
                     .foregroundStyle(r.fraction == nil && tab != .agents ? .secondary : .primary)
                 if tab == .agents {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(model.leftovers.isEmpty ? Color.primary.opacity(0.35) : Palette.orange)
-                            .frame(width: 5, height: 5)
+                    HStack(spacing: 2) {
+                        ForEach(0..<min(max(model.agents.count, 1), 5), id: \.self) { _ in
+                            Capsule().fill(model.leftovers.isEmpty
+                                           ? Color.primary.opacity(model.agents.isEmpty ? 0.12 : 0.42)
+                                           : Palette.orange)
+                        }
                     }
-                    .frame(height: 6, alignment: .leading)
+                    .frame(height: 3)
                     .padding(.top, 2)
                 } else {
                     Meter(fraction: r.fraction, level: r.level).padding(.top, 2)
@@ -53,7 +58,13 @@ struct VitalTiles: View {
             .frame(width: max(0, width - hPad * 2), alignment: .leading)
             .padding(.horizontal, hPad).padding(.vertical, 8)
             .frame(width: width, height: 68, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(selected ? Color.primary.opacity(0.09) : .clear))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.09))
+                        .matchedGeometryEffect(id: "selectedTile", in: tileSelection)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)

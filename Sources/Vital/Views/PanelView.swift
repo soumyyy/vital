@@ -9,14 +9,16 @@ struct PanelView: View {
     @State private var footerHeight: CGFloat = 0
 
     private var hasHeader: Bool { !model.overview || !model.unresponsiveGroups.isEmpty }
+    private var topInset: CGFloat { hasHeader ? 12 : 16 }
+    private var bottomInset: CGFloat { max(46, footerHeight + 24) }
     private var panelHeight: CGFloat {
         if !model.overview { return min(model.minHeight, model.maxHeight) }
-        let chrome = headerHeight + footerHeight + 28 + (hasHeader ? 24 : 12)
+        let chrome = headerHeight + bottomInset + topInset + (hasHeader ? 16 : 0)
         return min(model.maxHeight, max(model.floorHeight, contentHeight + chrome))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             if hasHeader {
                 VStack(spacing: 12) {
                     if !model.overview { VitalTiles(model: model) }
@@ -24,8 +26,9 @@ struct PanelView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .background(GeometryReader { g in Color.clear.preference(key: PanelSizes.self, value: PanelSizes(header: g.size.height)) })
+                .padding(.horizontal, 14).padding(.top, 16)
             }
-            ScrollView(.vertical, showsIndicators: true) {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
                     if model.overview {
                         OverviewView(model: model)
@@ -38,16 +41,25 @@ struct PanelView: View {
                 }
                 .background(GeometryReader { g in Color.clear.preference(key: PanelSizes.self, value: PanelSizes(content: g.size.height)) })
             }
+            .scrollIndicators(.never)
+            .scrollBounceBehavior(.basedOnSize)
+            .contentMargins(.horizontal, 14, for: .scrollContent)
+            .contentMargins(.top, topInset, for: .scrollContent)
+            .contentMargins(.bottom, bottomInset, for: .scrollContent)
+            .modifier(ScrollFade(top: topInset, bottom: bottomInset))
+            .slimIndicator(top: topInset, bottom: bottomInset)
             .frame(maxHeight: .infinity)
-            VStack(spacing: 12) {
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 10) {
                 if let p = model.pending { ConfirmBar(model: model, pending: p) }
                 else if let t = model.toast { ToastBar(text: t) }
                 FloatingPill(model: model, storage: model.storage).frame(maxWidth: .infinity, alignment: .trailing)
             }
             .fixedSize(horizontal: false, vertical: true)
             .background(GeometryReader { g in Color.clear.preference(key: PanelSizes.self, value: PanelSizes(footer: g.size.height)) })
+            .padding(.horizontal, 14).padding(.bottom, 12)
         }
-        .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 12)
         .frame(width: 340, height: panelHeight)
         .onPreferenceChange(PanelSizes.self) { s in
             contentHeight = s.content
@@ -104,10 +116,9 @@ struct StatusLine: View {
                     confirmLabel: "Confirm",
                     title: "Quit \(g.name)?",
                     detail: "Asks \(g.name) to quit cleanly.",
-                    destructive: true,
-                    translucent: true
+                    destructive: false
                 ) { model.quitGroup(g, force: false) }
-                .frame(minWidth: 82, alignment: .trailing)
+                .frame(minWidth: 76, alignment: .trailing)
                 .help("Quit \(g.name)")
             } else if model.tab == .memory, !model.confirmedLeftovers.isEmpty {
                 let confirmed = model.confirmedLeftovers
@@ -119,15 +130,14 @@ struct StatusLine: View {
                     confirmLabel: "Confirm",
                     title: "Quit \(confirmed.count) leftover process\(confirmed.count == 1 ? "" : "es")?",
                     detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
-                    destructive: true,
-                    translucent: true
+                    destructive: false
                 ) { model.quitLeftovers(confirmed) }
-                .frame(minWidth: 74, alignment: .trailing)
+                .frame(minWidth: 70, alignment: .trailing)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(color.opacity(0.13)))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(color.opacity(0.10)))
         .accessibilityElement(children: .contain)
     }
 }
@@ -166,7 +176,7 @@ struct ConfirmBar: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
+        .floatingSurface()
     }
     private var detail: String {
         let n = pending.groups.reduce(0) { $0 + $1.processes.count }
@@ -177,7 +187,7 @@ struct ConfirmBar: View {
 struct ToastBar: View {
     let text: String
     var body: some View {
-        Text(text).font(Typo.small).frame(maxWidth: .infinity, alignment: .leading).card()
+        Text(text).font(Typo.small).frame(maxWidth: .infinity, alignment: .leading).floatingSurface()
     }
 }
 

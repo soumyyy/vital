@@ -97,19 +97,29 @@ struct OverviewView: View {
         let count = s.agents.count
         let left = s.leftovers.count
         let level: HealthLevel = left > 0 ? .warning : .good
+        let totalAgentBytes = s.agents.reduce(UInt64(0)) { $0 + $1.footprintBytes }
         let leftBytes = s.leftovers.reduce(UInt64(0)) { $0 + $1.footprintBytes }
-        let captionText = left > 0 ? "\(left) leftover · \(Format.bytes(leftBytes, base: .binary))" : "All trees healthy"
+        let captionText = left > 0
+            ? "\(left) leftover · \(Format.bytes(leftBytes, base: .binary))"
+            : "\(Format.bytes(totalAgentBytes, base: .binary)) in use"
         return OverviewCard(title: "Agents", value: "\(count) active", level: level,
                             caption: Text(captionText), captionSpoken: captionText, open: { model.select(.agents) }) {
-            HStack(spacing: 5) {
-                ForEach(0..<min(count, 5), id: \.self) { _ in
-                    Circle().fill(Color.primary.opacity(0.5)).frame(width: 7, height: 7)
+            GeometryReader { g in
+                let total = max(1, Double(totalAgentBytes + leftBytes))
+                HStack(spacing: 2) {
+                    ForEach(s.agents.prefix(5)) { a in
+                        let frac = max(0.08, Double(a.footprintBytes) / total)
+                        Capsule()
+                            .fill(Color.primary.opacity(0.45))
+                            .frame(width: max(4, (g.size.width - CGFloat(max(0, min(s.agents.count, 5) - 1)) * 2) * frac))
+                    }
+                    if left > 0 {
+                        Capsule().fill(Palette.orange)
+                    }
+                    Spacer(minLength: 0)
                 }
-                ForEach(0..<min(left, 4), id: \.self) { _ in
-                    Circle().fill(Palette.orange).frame(width: 7, height: 7)
-                }
-                Spacer(minLength: 0)
             }
+            .frame(height: 5)
             .padding(.bottom, 4)
         }
     }
@@ -136,7 +146,9 @@ struct OverviewView: View {
                 }
             }
             if let n = s.network {
-                ThinRow(title: "Network", value: "↓ \(Format.rate(n.downBytesPerSec)) ↑ \(Format.rate(n.upBytesPerSec))", level: .good, open: nil) {
+                let netLabel = Text("↓ ").foregroundColor(Palette.blue) + Text("\(Format.rate(n.downBytesPerSec))  ")
+                    + Text("↑ ").foregroundColor(Palette.orange) + Text(Format.rate(n.upBytesPerSec))
+                ThinRow(title: "Network", richValue: netLabel, spokenValue: "down \(Format.rate(n.downBytesPerSec)), up \(Format.rate(n.upBytesPerSec))", level: .good, open: nil) {
                     ZStack {
                         Sparkline(values: down.map { $0 / top }, color: Palette.blue, filled: false, slots: Self.buckets)
                         Sparkline(values: up.map { $0 / top }, color: Palette.orange, filled: false, slots: Self.buckets)
@@ -184,6 +196,7 @@ private struct OverviewCard<Graph: View>: View {
     var captionSpoken = ""
     let open: (() -> Void)?
     @ViewBuilder var graph: Graph
+    @State private var hovering = false
 
     var body: some View {
         let content = VStack(alignment: .leading, spacing: 2) {
@@ -196,8 +209,10 @@ private struct OverviewCard<Graph: View>: View {
         }
         .frame(maxWidth: .infinity, minHeight: 92, maxHeight: 92, alignment: .leading)
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(Color.primary.opacity(hovering && open != nil ? 0.085 : 0.055)))
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title), \(value). \(captionSpoken)")
         if let open { Button(action: open) { content }.buttonStyle(.plain).focusEffectDisabled() } else { content }
@@ -207,22 +222,33 @@ private struct OverviewCard<Graph: View>: View {
 /// One line: name, a small bar or graph, and the value.
 private struct ThinRow<Graph: View>: View {
     let title: String
-    let value: String
+    let richValue: Text
+    let spokenValue: String
     let level: HealthLevel
     let open: (() -> Void)?
     @ViewBuilder var graph: Graph
+
+    init(title: String, value: String, level: HealthLevel, open: (() -> Void)?, @ViewBuilder graph: () -> Graph) {
+        self.title = title; self.richValue = Text(value); self.spokenValue = value
+        self.level = level; self.open = open; self.graph = graph()
+    }
+
+    init(title: String, richValue: Text, spokenValue: String, level: HealthLevel, open: (() -> Void)?, @ViewBuilder graph: () -> Graph) {
+        self.title = title; self.richValue = richValue; self.spokenValue = spokenValue
+        self.level = level; self.open = open; self.graph = graph()
+    }
 
     var body: some View {
         let row = HStack(spacing: 10) {
             Text(title).font(Typo.small).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
             graph.frame(maxWidth: .infinity)
-            Text(value).font(Typo.small).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            richValue.font(Typo.small).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(level == .good ? Color.primary : Palette.text(level))
                 .frame(minWidth: 150, alignment: .trailing).layoutPriority(1)
         }
         .frame(height: 30).contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title), \(value)")
+        .accessibilityLabel("\(title), \(spokenValue)")
         if let open { Button(action: open) { row }.buttonStyle(.plain).focusEffectDisabled() } else { row }
     }
 }

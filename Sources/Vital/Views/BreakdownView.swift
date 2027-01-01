@@ -304,9 +304,8 @@ struct AgentTreeRow: View {
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
-                    .layoutPriority(1)
-                    Spacer(minLength: 4)
-                    Text(Format.bytes(tree.footprintBytes, base: .binary)).font(Typo.medium).monospacedDigit()
+                    Spacer(minLength: 6)
+                    Text(Format.bytes(tree.footprintBytes, base: .binary)).font(Typo.medium).monospacedDigit().fixedSize()
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
                 }

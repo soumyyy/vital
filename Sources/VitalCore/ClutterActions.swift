@@ -13,8 +13,9 @@ public enum ClutterActionOutcome: Equatable, Sendable {
 /// and clean, merged Git worktrees (`git worktree remove`, never `--force`).
 public enum ClutterActions {
     /// Moves a verified-safe cache/build directory to macOS Trash. Never permanently deletes.
-    /// Re-verifies active CWD and staleness immediately before trashing.
-    public static func trashCache(_ item: ClutterItem, staleDays: Int? = nil, activeCWDs: Set<String>? = nil, now: Date = Date()) -> ClutterActionOutcome {
+    /// Re-verifies active CWD, owning tools, and staleness immediately before trashing.
+    public static func trashCache(_ item: ClutterItem, staleDays: Int? = nil, activeCWDs: Set<String>? = nil,
+                                  runningToolNames: Set<String>? = nil, now: Date = Date()) -> ClutterActionOutcome {
         guard item.category == .projectBuild || item.category == .globalCache else {
             return .unsafe(reason: "Only project build and global dev caches can be moved to Trash.")
         }
@@ -33,9 +34,13 @@ public enum ClutterActions {
         if ProcessCWD.isPathActive(lockPath, activeCWDs: liveCWDs) {
             return .inUse
         }
+        if item.category == .globalCache, let tools = ClutterAudit.owningToolsByCacheName[item.name] {
+            let liveTools = runningToolNames ?? ClutterAudit.currentRunningProcessNames()
+            if tools.contains(where: { liveTools.contains($0) }) { return .inUse }
+        }
         let requiredStale = staleDays ?? VitalConfig.load().staleDays ?? 7
         let (_, newest) = ClutterAudit.allocatedBytesAndNewestMtime(at: item.path)
-        if let newest, Int(now.timeIntervalSince(newest) / 86_400) < requiredStale {
+        guard let newest, Int(now.timeIntervalSince(newest) / 86_400) >= requiredStale else {
             return .inUse
         }
         do {
@@ -48,8 +53,8 @@ public enum ClutterActions {
     }
 
     /// Removes a clean, merged linked Git worktree via `git worktree remove` (never `--force`).
-    /// Re-verifies active CWD, HEAD reachability, ignored secrets, and hidden edits immediately before removal.
-    public static func removeWorktree(_ item: ClutterItem, activeCWDs: Set<String>? = nil) -> ClutterActionOutcome {
+    /// Re-verifies active CWD, staleness, HEAD reachability, ignored secrets, and hidden edits immediately before removal.
+    public static func removeWorktree(_ item: ClutterItem, staleDays: Int? = nil, activeCWDs: Set<String>? = nil, now: Date = Date()) -> ClutterActionOutcome {
         guard item.category == .worktree, let repoRoot = item.repoRoot else {
             return .unsafe(reason: "Not a linked Git worktree.")
         }
@@ -63,6 +68,11 @@ public enum ClutterActions {
 
         let liveCWDs = activeCWDs ?? ProcessCWD.activeDirectories()
         if ProcessCWD.isPathActive(item.path, activeCWDs: liveCWDs) {
+            return .inUse
+        }
+        let requiredStale = staleDays ?? VitalConfig.load().staleDays ?? 7
+        let (_, newest) = ClutterAudit.allocatedBytesAndNewestMtime(at: item.path)
+        guard let newest, Int(now.timeIntervalSince(newest) / 86_400) >= requiredStale else {
             return .inUse
         }
 

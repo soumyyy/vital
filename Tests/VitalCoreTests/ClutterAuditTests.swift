@@ -198,4 +198,27 @@ import Testing
     let check = ClutterAudit.inspectWorktreeSafety(wtPath: wt.path, repo: gitRepo.path, branch: "feat-env")
     #expect(!check.isCleanAndSafe)
     #expect(check.reason.contains("ignored"))
+
+    // 4. Entirely ignored `build/` (collapsed by git to `!! build/`) containing `.env` MUST also be blocked!
+    try Data("build/\n".utf8).write(to: gitRepo.appendingPathComponent(".gitignore"))
+    #expect(git(["rm", "-rf", "build"], in: gitRepo))
+    #expect(git(["commit", "-am", "ignore whole build dir"], in: gitRepo))
+    let wtCollapsed = tmp.appendingPathComponent("wt-collapsed-env")
+    #expect(git(["worktree", "add", "-b", "feat-collapsed", wtCollapsed.path], in: gitRepo))
+    try fm.createDirectory(at: wtCollapsed.appendingPathComponent("build"), withIntermediateDirectories: true)
+    try Data("TOP_SECRET=1".utf8).write(to: wtCollapsed.appendingPathComponent("build/.env"))
+    let collapsedCheck = ClutterAudit.inspectWorktreeSafety(wtPath: wtCollapsed.path, repo: gitRepo.path, branch: "feat-collapsed")
+    #expect(!collapsedCheck.isCleanAndSafe)
+
+    // 5. Committed nested `ios/Pods` in a monorepo must be skipped (never rated safe!).
+    let iosDir = gitRepo.appendingPathComponent("ios")
+    try fm.createDirectory(at: iosDir.appendingPathComponent("Pods"), withIntermediateDirectories: true)
+    try Data("platform :ios".utf8).write(to: iosDir.appendingPathComponent("Podfile"))
+    try Data(repeating: 9, count: 64_000).write(to: iosDir.appendingPathComponent("Pods/lib.a"))
+    #expect(git(["add", "ios"], in: gitRepo))
+    #expect(git(["commit", "-m", "commit Pods"], in: gitRepo))
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: iosDir.appendingPathComponent("Pods/lib.a").path)
+    try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: iosDir.appendingPathComponent("Pods").path)
+    let r3 = ClutterAudit.scan(devRoots: [gitRepo.path], staleDays: 7, minBytes: 1_000, includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
+    #expect(!r3.items.contains { $0.name.contains("Pods") })
 }

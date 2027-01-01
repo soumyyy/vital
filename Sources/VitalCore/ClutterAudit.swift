@@ -219,7 +219,7 @@ public enum ClutterAudit {
         let (projectItems, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
                                                     staleDays: effectiveStale, minBytes: minBytes, now: now)
         items.append(contentsOf: projectItems)
-        items.append(contentsOf: scanWorktrees(repoRoots: gitRepos, excluded: excluded, activeCWDs: liveCWDs,
+        items.append(contentsOf: scanWorktrees(repoRoots: gitRepos, allowedRoots: roots, excluded: excluded, activeCWDs: liveCWDs,
                                                staleDays: effectiveStale, minBytes: minBytes, now: now))
 
         items.sort { $0.estimatedBytes > $1.estimatedBytes }
@@ -239,7 +239,7 @@ public enum ClutterAudit {
         return out
     }
 
-    private static let owningToolsByCacheName: [String: [String]] = [
+    public static let owningToolsByCacheName: [String: [String]] = [
         "Xcode DerivedData": ["xcode", "xcodebuild", "swift-frontend", "sourcekit-lsp"],
         "CoreSimulator caches": ["xcode", "xcodebuild", "simulator", "simctl"],
         "SwiftPM cache": ["swift", "swift-package", "xcodebuild", "xcode"],
@@ -306,16 +306,20 @@ public enum ClutterAudit {
         let fm = FileManager.default
         let ruleByDir = Dictionary(uniqueKeysWithValues: ClutterRegistry.projectRules.map { ($0.dirName, $0) })
 
-        func walkDir(_ dir: String, depth: Int) {
+        func walkDir(_ dir: String, depth: Int, enclosingRepo: String?) {
             guard depth <= 3, !excluded.contains(dir) else { return }
             guard let kids = try? fm.contentsOfDirectory(atPath: dir) else { return }
             let kidSet = Set(kids)
 
+            var currentRepo = enclosingRepo
             if kidSet.contains(".git") {
                 let gitPath = dir + "/.git"
                 var isDir: ObjCBool = false
-                if fm.fileExists(atPath: gitPath, isDirectory: &isDir), isDir.boolValue, seenRepos.insert(dir).inserted {
-                    gitRepos.append(dir)
+                if fm.fileExists(atPath: gitPath, isDirectory: &isDir) {
+                    currentRepo = dir
+                    if isDir.boolValue, seenRepos.insert(dir).inserted {
+                        gitRepos.append(dir)
+                    }
                 }
             }
 
@@ -325,17 +329,30 @@ public enum ClutterAudit {
                 if rule.requiresLockfile && !ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) }) { continue }
                 let artifactPath = dir + "/" + dirName
                 guard !excluded.contains(artifactPath), seenArtifacts.insert(artifactPath).inserted else { continue }
-                // Skip committed/tracked dependency directories (e.g. vendored Pods/ or node_modules/).
-                if kidSet.contains(".git"), hasGitTools(),
-                   let tracked = runGit(["ls-files", "--", dirName], in: dir), !tracked.isEmpty { continue }
+
+                // Check git tracking against the enclosing repo (handles monorepos like ios/Pods and apps/web/node_modules).
+                // Fail closed: if git fails, mark for review rather than safe.
+                var gitCheckFailed = false
+                if let repo = currentRepo, hasGitTools() {
+                    let relPath = artifactPath.hasPrefix(repo + "/") ? String(artifactPath.dropFirst(repo.count + 1)) : dirName
+                    if let tracked = runGit(["ls-files", "--", relPath], in: repo) {
+                        if !tracked.isEmpty { continue }  // committed dependency directory: never flag!
+                    } else {
+                        gitCheckFailed = true
+                    }
+                }
+
                 let (bytes, newest) = allocatedBytesAndNewestMtime(at: artifactPath)
                 guard bytes >= minBytes else { continue }
                 let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
-                let active = ProcessCWD.isPathActive(dir, activeCWDs: activeCWDs)
+                let lockRoot = currentRepo ?? dir
+                let active = ProcessCWD.isPathActive(lockRoot, activeCWDs: activeCWDs)
                 let safety: ClutterSafety
                 let detail: String
                 if active {
                     safety = .inUse; detail = "in use"
+                } else if gitCheckFailed {
+                    safety = .review; detail = "git check failed"
                 } else if age >= staleDays {
                     safety = .safe; detail = "\(age)d idle"
                 } else {
@@ -345,7 +362,7 @@ public enum ClutterAudit {
                 items.append(ClutterItem(
                     id: "artifact:\(artifactPath)", name: "\(repoName) / \(dirName)", path: artifactPath,
                     category: .projectBuild, safety: safety, rebuildCost: rule.rebuildCost,
-                    estimatedBytes: bytes, ageDays: age, detail: detail, repoRoot: dir
+                    estimatedBytes: bytes, ageDays: age, detail: detail, repoRoot: lockRoot
                 ))
             }
 
@@ -358,12 +375,12 @@ public enum ClutterAudit {
                     // Never follow symlinks out of the dev root.
                     if let attrs = try? fm.attributesOfItem(atPath: sub),
                        (attrs[.type] as? FileAttributeType) == .typeSymbolicLink { continue }
-                    walkDir(sub, depth: depth + 1)
+                    walkDir(sub, depth: depth + 1, enclosingRepo: currentRepo)
                 }
             }
         }
 
-        for root in roots { walkDir(root, depth: 0) }
+        for root in roots { walkDir(root, depth: 0, enclosingRepo: nil) }
         return (items, gitRepos)
     }
 
@@ -376,7 +393,19 @@ public enum ClutterAudit {
             || fm.fileExists(atPath: "/opt/homebrew/bin/git")
     }
 
-    static func scanWorktrees(repoRoots: [String], excluded: Set<String>, activeCWDs: Set<String>,
+    static func isInsideAllowedRoots(_ path: String, allowedRoots: [String], excluded: Set<String>) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        for ex in excluded {
+            let exRes = URL(fileURLWithPath: ex).resolvingSymlinksInPath().path
+            if resolved == exRes || resolved.hasPrefix(exRes + "/") { return false }
+        }
+        return allowedRoots.contains { root in
+            let rRes = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+            return resolved == rRes || resolved.hasPrefix(rRes + "/")
+        }
+    }
+
+    static func scanWorktrees(repoRoots: [String], allowedRoots: [String], excluded: Set<String>, activeCWDs: Set<String>,
                               staleDays: Int, minBytes: UInt64, now: Date) -> [ClutterItem] {
         guard hasGitTools() else { return [] }
         var items: [ClutterItem] = []
@@ -387,7 +416,9 @@ public enum ClutterAudit {
             let entries = parseWorktreePorcelainZ(raw)
             // First entry in `git worktree list` is the main worktree; only inspect linked worktrees.
             for wt in entries.dropFirst() {
-                guard !wt.path.isEmpty, !excluded.contains(wt.path), seen.insert(wt.path).inserted else { continue }
+                guard !wt.path.isEmpty, seen.insert(wt.path).inserted else { continue }
+                // Enforce consented dev roots so linked worktrees in Documents/Desktop/external volumes are never touched.
+                guard isInsideAllowedRoots(wt.path, allowedRoots: allowedRoots, excluded: excluded) else { continue }
                 guard FileManager.default.fileExists(atPath: wt.path) else { continue }
                 let (bytes, newest) = allocatedBytesAndNewestMtime(at: wt.path)
                 guard bytes >= minBytes else { continue }
@@ -464,11 +495,29 @@ public enum ClutterAudit {
         public var reason: String
     }
 
-    /// Only whole ignored artifact directories (never files nested inside a tracked `build/` dir like `build/.env`).
+    /// Strictly disposable, tool-managed ignored directories (generic `build/`, `dist/`, `target/`, `venv/`
+    /// are excluded because users frequently put `.env` or local data inside them).
     private static let safeIgnoredDirs: Set<String> = [
-        "node_modules/", ".build/", "target/", ".next/", ".nuxt/", ".turbo/", ".vite/",
-        ".venv/", "venv/", "__pycache__/", ".pytest_cache/", "Pods/", ".gradle/", "dist/", "build/", ".swiftpm/"
+        "node_modules/", ".build/", ".next/", ".nuxt/", ".turbo/", ".vite/",
+        "__pycache__/", ".pytest_cache/", ".swiftpm/"
     ]
+
+    private static let sensitiveFilePatterns = [".env", ".sqlite", ".db", ".pem", ".key", ".p12"]
+
+    /// Scans an ignored directory to ensure it contains no `.env*`, keys, or local databases.
+    private static func containsSensitiveFile(in dirPath: String) -> Bool {
+        guard let enumerator = FileManager.default.enumerator(atPath: dirPath) else { return true }
+        var scanned = 0
+        while let rel = enumerator.nextObject() as? String {
+            scanned += 1
+            if scanned > 20_000 { return true } // fail closed on huge uninspectable trees
+            let name = (rel as NSString).lastPathComponent.lowercased()
+            if name == ".env" || name.hasPrefix(".env.") || sensitiveFilePatterns.dropFirst().contains(where: { name.hasSuffix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
 
     /// Shared by both `ClutterAudit` and `ClutterActions.removeWorktree` so removal always re-verifies HEAD,
     /// merge reachability, ignored files, and hidden skip-worktree/assume-unchanged edits.
@@ -484,7 +533,7 @@ public enum ClutterAudit {
             let code = String(line.prefix(2))
             let rel = String(line.dropFirst(3))
             if code == "!!" {
-                if !safeIgnoredDirs.contains(rel) {
+                if !safeIgnoredDirs.contains(rel) || containsSensitiveFile(in: wtPath + "/" + rel) {
                     hasSensitiveIgnored = true
                 }
             } else if code == "??" {
@@ -497,23 +546,24 @@ public enum ClutterAudit {
         if hasUntracked { return .init(isCleanAndSafe: false, isMerged: false, reason: "untracked files") }
         if hasSensitiveIgnored { return .init(isCleanAndSafe: false, isMerged: false, reason: "ignored local files") }
 
-        // Check for skip-worktree ('S') or assume-unchanged (lowercase) flags that hide edits from `git status`.
-        if let lsData = runGit(["ls-files", "-v"], in: wtPath) {
-            for line in String(decoding: lsData, as: UTF8.self).split(separator: "\n") {
-                guard let flag = line.first else { continue }
-                if flag == "S" || (flag.isASCII && flag.isLowercase) {
-                    return .init(isCleanAndSafe: false, isMerged: false, reason: "hidden local edits")
-                }
+        // Check for skip-worktree ('S') or assume-unchanged (lowercase) flags; fail closed if git fails.
+        guard let lsData = runGit(["ls-files", "-v"], in: wtPath) else {
+            return .init(isCleanAndSafe: false, isMerged: false, reason: "index unreadable")
+        }
+        for line in String(decoding: lsData, as: UTF8.self).split(separator: "\n") {
+            guard let flag = line.first else { continue }
+            if flag == "S" || (flag.isASCII && flag.isLowercase) {
+                return .init(isCleanAndSafe: false, isMerged: false, reason: "hidden local edits")
             }
         }
 
-        // Re-read current HEAD directly from the worktree (never trust a cached commit hash).
+        // Re-read current HEAD and check real branches under refs/heads (ignores detached HEAD lines).
         guard let headData = runGit(["rev-parse", "HEAD"], in: wtPath) else {
             return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
         }
         let head = String(decoding: headData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !head.isEmpty,
-              let branchesData = runGit(["branch", "--contains", head, "--format=%(refname:short)"], in: repo) else {
+              let branchesData = runGit(["for-each-ref", "--contains", head, "--format=%(refname:short)", "refs/heads"], in: repo) else {
             return .init(isCleanAndSafe: true, isMerged: false, reason: "not verified merged")
         }
         let branches = String(decoding: branchesData, as: UTF8.self)

@@ -41,11 +41,10 @@ public enum AgentSkill {
             (root: home + "/.claude", skillDir: home + "/.claude/skills/vital"),
             (root: home + "/.codex", skillDir: home + "/.codex/skills/vital"),
         ]
+        let detected = targets.filter { fm.fileExists(atPath: $0.root) }
+        let selected = detected.isEmpty ? [targets[0]] : detected
         var results: [InstallResult] = []
-        for t in targets {
-            // Install into ~/.claude always if nothing else exists, or into any detected tool home.
-            let shouldInstall = fm.fileExists(atPath: t.root) || t.root.hasSuffix("/.claude")
-            guard shouldInstall else { continue }
+        for t in selected {
             let fileURL = URL(fileURLWithPath: t.skillDir).appendingPathComponent("SKILL.md")
             if fm.fileExists(atPath: fileURL.path) && !force {
                 results.append(InstallResult(path: fileURL.path, status: "skipped_exists"))

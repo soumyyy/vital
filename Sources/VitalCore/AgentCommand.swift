@@ -58,7 +58,9 @@ public struct AgentCommand: Equatable, Sendable {
             let parts = arg.split(separator: "=", maxSplits: 1).map(String.init)
             let option = parts[0], inline = parts.count > 1 ? parts[1] : nil
             switch option {
-            case "--json": json = true
+            case "--json":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                json = true
             case "--by" where name == "apps":
                 let v = try value(option, inline)
                 guard let m = ["cpu": RankMetric.cpu, "memory": .memory, "power": .power, "disk": .disk][v] else { throw ParseError.badValue(option: option, value: v) }
@@ -67,7 +69,9 @@ public struct AgentCommand: Equatable, Sendable {
                 let v = try value(option, inline)
                 guard let n = Int(v), (1...100).contains(n) else { throw ParseError.badValue(option: option, value: v) }
                 limit = n
-            case "--processes" where name == "apps": processes = true
+            case "--processes" where name == "apps":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                processes = true
             case "--range" where name == "history":
                 let v = try value(option, inline)
                 guard let w = parseWindow(v) else { throw ParseError.badValue(option: option, value: v) }
@@ -76,7 +80,9 @@ public struct AgentCommand: Equatable, Sendable {
                 let v = try value(option, inline)
                 guard let d = parseDays(v) else { throw ParseError.badValue(option: option, value: v) }
                 staleDays = d
-            case "--force" where name == "skill": force = true
+            case "--force" where name == "skill":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                force = true
             case let o where o.hasPrefix("-"): throw ParseError.unknownOption(o)
             default: positional.append(arg)
             }
@@ -88,6 +94,7 @@ public struct AgentCommand: Equatable, Sendable {
         case "ports": return AgentCommand(kind: .ports, json: json)
         case "clutter": return AgentCommand(kind: .clutter(staleDays: staleDays), json: json)
         case "skill":
+            guard positional.count <= 1 else { throw ParseError.unknownOption(positional[1]) }
             let sub = positional.first ?? "print"
             guard sub == "install" || sub == "print" else { throw ParseError.badValue(option: "action", value: sub) }
             return AgentCommand(kind: .skill(install: sub == "install", force: force), json: json)

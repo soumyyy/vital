@@ -235,9 +235,10 @@ final class PanelModel: ObservableObject {
     }
 
     func resumeWorker(_ key: ProcessKey, name: String) {
-        _ = actions.resume(key, registry: pauseRegistry)
-        pausedEntries = pauseRegistry.all()
-        show(toast: "Resumed \(name).")
+        let outcome = actions.resume(key, registry: pauseRegistry)
+        pausedEntries = pauseRegistry.all(pruningDeadUsing: SystemProcessControl())
+        if outcome == .gone { show(toast: "Resumed \(name).") }
+        else { show(toast: Self.message(for: outcome, name: name, forced: false)) }
     }
 
     func stopAgentTree(_ tree: AgentTree) {

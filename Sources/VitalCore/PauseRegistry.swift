@@ -29,9 +29,16 @@ public final class PauseRegistry {
         load()
     }
 
-    public func all() -> [Entry] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(entries.values).sorted { $0.pausedAt < $1.pausedAt }
+    public func all(pruningDeadUsing control: ProcessControl? = nil) -> [Entry] {
+        lock.lock()
+        var list = Array(entries.values)
+        lock.unlock()
+        if let control {
+            let dead = list.filter { !control.isAlive($0.key) }
+            for d in dead { remove(d.key) }
+            list = list.filter { control.isAlive($0.key) }
+        }
+        return list.sorted { $0.pausedAt < $1.pausedAt }
     }
 
     public func contains(_ key: ProcessKey) -> Bool {
@@ -59,16 +66,18 @@ public final class PauseRegistry {
         _ = save(snapshot)
     }
 
-    /// Resumes every live process still matching its exact `ProcessKey` and clears the registry.
+    /// Resumes every live process still matching its exact `ProcessKey`. Retains any entry where SIGCONT failed.
     @discardableResult
     public func resumeAll(control: ProcessControl = SystemProcessControl()) -> Int {
         let list = all()
         var resumed = 0
         for e in list {
-            if control.isAlive(e.key) {
-                if control.signal(e.key.pid, SIGCONT) == 0 { resumed += 1 }
+            if !control.isAlive(e.key) {
+                remove(e.key)
+            } else if control.signal(e.key.pid, SIGCONT) == 0 {
+                resumed += 1
+                remove(e.key)
             }
-            remove(e.key)
         }
         return resumed
     }
@@ -101,11 +110,14 @@ public final class PauseRegistry {
 
 public extension ProcessActions {
     /// Pauses a single non-protected worker process (`SIGSTOP`). Persists ownership BEFORE signaling
-    /// and rolls back if the signal fails, so a crash can never leave an untracked frozen process.
+    /// and revalidates `ProcessKey` right before signaling, rolling back if the signal fails.
     func pause(_ row: ProcessRow, registry: PauseRegistry) -> ActionOutcome {
         guard !Protection.isProtected(pid: row.pid, name: row.name) else { return .protected }
-        guard SystemProcessControl().isAlive(row.key) else { return .gone }
+        let sys = SystemProcessControl()
+        guard sys.isAlive(row.key) else { return .gone }
         guard registry.record(key: row.key, name: row.name) else { return .denied }
+        // Revalidate exact PID+start after disk I/O to eliminate PID-reuse window.
+        guard sys.isAlive(row.key) else { registry.remove(row.key); return .gone }
         let rc = kill(row.pid, SIGSTOP)
         if rc != 0 {
             let err = errno
@@ -116,12 +128,18 @@ public extension ProcessActions {
     }
 
     /// Resumes a Vital-paused process (`SIGCONT`) only if its exact `ProcessKey` is still alive.
+    /// Retains the registry entry if SIGCONT fails with EPERM so recovery is never lost.
     func resume(_ key: ProcessKey, registry: PauseRegistry) -> ActionOutcome {
         guard registry.contains(key) else { return .gone }
-        defer { registry.remove(key) }
-        guard SystemProcessControl().isAlive(key) else { return .gone }
+        let sys = SystemProcessControl()
+        guard sys.isAlive(key) else { registry.remove(key); return .gone }
         let rc = kill(key.pid, SIGCONT)
-        if rc != 0 { return errno == EPERM ? .denied : .gone }
+        if rc != 0 {
+            if errno == EPERM { return .denied }
+            registry.remove(key)
+            return .gone
+        }
+        registry.remove(key)
         return .gone
     }
 }

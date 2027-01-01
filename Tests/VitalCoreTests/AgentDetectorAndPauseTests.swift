@@ -74,5 +74,47 @@ private final class FakePauseControl: ProcessControl, @unchecked Sendable {
                             footprintBytes: 300_000_000, lineage: .init(ppid: 50, pgid: 50, uid: 501))
     let trees = AgentDetector.detect(rows: [cursor, pg, zsh, safari], includeLiveDetails: false, selfPid: 999)
     #expect(trees.count == 1)
-    #expect(trees[0].members.map(\.pid) == [50])
+    #expect(trees[0].members.map(\.pid) == [50, 52])
+}
+
+@Test func agentDetectorSeparatesHostFromSpawnedAgentsAndDetectsVersionedClaude() {
+    // T3 Code spawns native versioned Claude (`2.1.326` under `claude/versions/`) -> zsh -> node, plus Codex.
+    let t3 = ProcessRow(key: .init(pid: 100, start: 1), name: "T3 Code (Nightly)", path: "/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)",
+                        footprintBytes: 600_000_000, lineage: .init(ppid: 1, pgid: 100, uid: 501))
+    let claude = ProcessRow(key: .init(pid: 101, start: 2), name: "2.1.326", path: "/Users/dev/.local/share/claude/versions/2.1.326",
+                            footprintBytes: 220_000_000, lineage: .init(ppid: 100, pgid: 101, uid: 501))
+    let zsh = ProcessRow(key: .init(pid: 102, start: 3), name: "zsh", path: "/bin/zsh",
+                         footprintBytes: 10_000_000, lineage: .init(ppid: 101, pgid: 101, uid: 501))
+    let node = ProcessRow(key: .init(pid: 103, start: 4), name: "node", path: "/opt/homebrew/bin/node",
+                          footprintBytes: 150_000_000, lineage: .init(ppid: 102, pgid: 101, uid: 501))
+    let codex = ProcessRow(key: .init(pid: 104, start: 5), name: "codex", path: "/opt/homebrew/bin/codex",
+                           footprintBytes: 180_000_000, lineage: .init(ppid: 100, pgid: 104, uid: 501))
+
+    let trees = AgentDetector.detect(rows: [t3, claude, zsh, node, codex], includeLiveDetails: false, selfPid: 999)
+    #expect(trees.count == 3)
+    let claudeTree = trees.first { $0.name == "Claude Code" }
+    let codexTree = trees.first { $0.name == "Codex" }
+    let t3Tree = trees.first { $0.name == "T3 Code" }
+
+    #expect(claudeTree?.hostName == "T3 Code")
+    #expect(claudeTree?.members.map(\.pid) == [101, 102, 103])
+    #expect(claudeTree?.footprintBytes == 380_000_000)
+
+    #expect(codexTree?.hostName == "T3 Code")
+    #expect(codexTree?.members.map(\.pid) == [104])
+
+    // T3 Code does NOT double-count Claude or Codex!
+    #expect(t3Tree?.members.map(\.pid) == [100])
+    #expect(t3Tree?.footprintBytes == 600_000_000)
+}
+
+@Test func ollamaAppKeepsBundledOllamaServerChild() {
+    let app = ProcessRow(key: .init(pid: 200, start: 1), name: "Ollama", path: "/Applications/Ollama.app/Contents/MacOS/Ollama",
+                         footprintBytes: 100_000_000, lineage: .init(ppid: 1, pgid: 200, uid: 501))
+    let srv = ProcessRow(key: .init(pid: 201, start: 2), name: "ollama", path: "/Applications/Ollama.app/Contents/Resources/ollama",
+                         footprintBytes: 2_000_000_000, lineage: .init(ppid: 200, pgid: 200, uid: 501))
+    let trees = AgentDetector.detect(rows: [app, srv], includeLiveDetails: false, selfPid: 999)
+    #expect(trees.count == 1)
+    #expect(trees[0].members.map(\.pid) == [200, 201])
+    #expect(trees[0].footprintBytes == 2_100_000_000)
 }

@@ -36,8 +36,11 @@ struct BreakdownView: View {
                     .frame(maxWidth: .infinity).frame(height: CGFloat(Self.shortCount) * 32).card()
             }
         } else {
-            // On Heat, rows that round to 0.0 W say nothing.
-            let all = model.tab == .heat ? model.ranked.filter { ($0.watts ?? 0) >= 0.05 } : model.ranked
+            // On Heat, rows that round to 0.0 W say nothing. On Memory, hide groups whose processes are
+            // already shown in LeftoversRow so leftovers are never listed twice.
+            let leftoverKeys: Set<ProcessKey> = model.tab == .memory ? Set(model.leftovers.flatMap { $0.members.map(\.key) }) : []
+            let all = (model.tab == .heat ? model.ranked.filter { ($0.watts ?? 0) >= 0.05 } : model.ranked)
+                .filter { g in g.isAggregate || leftoverKeys.isEmpty || !g.processes.allSatisfy { leftoverKeys.contains($0.key) } }
             let apps = all.filter { !$0.isAggregate }
             let groups = Array(apps.prefix(model.showAll ? Self.longCount : Self.shortCount))
             let system = model.tab == .heat ? nil : all.first { $0.isAggregate }
@@ -265,6 +268,7 @@ struct AgentTreeRow: View {
     private var metaText: String {
         var parts: [String] = []
         if let repo = tree.repoName { parts.append(repo) }
+        if let host = tree.hostName { parts.append("via \(host)") }
         if !tree.ports.isEmpty { parts.append(tree.ports.prefix(2).map { ":\($0)" }.joined(separator: " ")) }
         if parts.isEmpty && tree.members.count > 1 { parts.append("\(tree.members.count) procs") }
         return parts.joined(separator: " · ")
@@ -594,7 +598,7 @@ struct ClutterCategoryRow: View {
 
             if isOpen {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(items.prefix(8)) { item in
+                    ForEach(items) { item in
                         HStack(spacing: 6) {
                             Text(item.name).lineLimit(1)
                                 .foregroundStyle(item.safety == .inUse ? .tertiary : .primary)

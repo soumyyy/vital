@@ -25,14 +25,18 @@ public final class LeftoverClassifier {
         "swift-frontend", "sourcekit-lsp", "clangd", "rust-analyzer", "pyright", "eslint_d", "prettierd"
     ]
 
-    /// Intentional long-lived background services and shells that must never be flagged as leftovers.
-    public static let managedServiceNames: Set<String> = [
+    /// Intentional long-lived background services that must never be flagged as leftovers or pruned from agent trees.
+    public static let managedDaemonNames: Set<String> = [
         "launchd", "kernel_task", "WindowServer", "loginwindow",
         "ollama", "docker", "com.docker.backend", "orbstack", "colima", "limactl",
         "postgres", "mysqld", "redis-server", "mongod", "nginx", "caddy",
         "tmux", "screen", "ssh", "sshd", "ssh-agent", "tailscaled",
-        "zsh", "bash", "fish", "sh", "login", "cfprefsd", "distnoted"
+        "cfprefsd", "distnoted"
     ]
+
+    public static let shellNames: Set<String> = ["zsh", "bash", "fish", "sh", "login"]
+
+    public static let managedServiceNames: Set<String> = managedDaemonNames.union(shellNames)
 
     public init() {}
 
@@ -81,21 +85,17 @@ public final class LeftoverClassifier {
             guard !Self.isManagedService(row) else { continue }
             guard !launchdJobPIDs.contains(row.pid) else { continue }
 
-            // Exclude helpers inside a `.app` bundle if another process from that same `.app` is still running.
-            if let b = Grouping.bundlePath(of: row.path) {
-                let siblingRunning = rows.contains { $0.key != row.key && Grouping.bundlePath(of: $0.path) == b }
-                if siblingRunning { continue }
-            }
+            // Exclude processes inside any `.app` bundle from leftover classification.
+            if Grouping.bundlePath(of: row.path) != nil { continue }
 
             let helper = Self.isKnownHelper(row)
             let groupLeaderDead = lin.pgid != row.pid && tree.byPid[lin.pgid] == nil
             let ownerAlive = row.responsiblePid.map { $0 > 1 && tree.byPid[$0] != nil } ?? false
 
-            // Tier 1: Confirmed — Vital observed its non-PID-1 parent exit AND corroborating evidence
-            // (known helper OR dead process group leader) AND no live responsible app (rules out nohup/disown).
-            if lin.ppid == 1, let formerOwner = confirmedDetached[row.key], !ownerAlive, (helper || groupLeaderDead) {
-                var reasons: [LeftoverReason] = [.parentExitObserved]
-                if helper { reasons.append(.knownHelper) }
+            // Tier 1: Confirmed — Vital observed its non-PID-1 parent exit AND positive helper evidence
+            // AND no live responsible app (rules out nohup/disown and arbitrary background jobs).
+            if lin.ppid == 1, let formerOwner = confirmedDetached[row.key], !ownerAlive, helper {
+                var reasons: [LeftoverReason] = [.parentExitObserved, .knownHelper]
                 if groupLeaderDead { reasons.append(.groupLeaderGone) }
                 candidates.append((row, .confirmed, reasons, formerOwner))
                 continue
@@ -199,6 +199,14 @@ public final class LeftoverClassifier {
     public static func isManagedService(_ row: ProcessRow) -> Bool {
         let lowerName = row.name.lowercased()
         if managedServiceNames.contains(row.name) || managedServiceNames.contains(lowerName) { return true }
+        if row.path.hasPrefix("/System/") || row.path.hasPrefix("/usr/libexec/") || row.path.hasPrefix("/usr/sbin/") { return true }
+        return false
+    }
+
+    /// True for real background daemons (databases, docker, tmux, sshd) — excludes interactive shells.
+    public static func isManagedDaemon(_ row: ProcessRow) -> Bool {
+        let lowerName = row.name.lowercased()
+        if managedDaemonNames.contains(row.name) || managedDaemonNames.contains(lowerName) { return true }
         if row.path.hasPrefix("/System/") || row.path.hasPrefix("/usr/libexec/") || row.path.hasPrefix("/usr/sbin/") { return true }
         return false
     }

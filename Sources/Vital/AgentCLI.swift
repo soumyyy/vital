@@ -35,6 +35,7 @@ enum AgentCLI {
                 } else {
                     for r in res { print("\(r.status): \(r.path)") }
                 }
+                if res.contains(where: { $0.status == "failed" }) { exit(1) }
             } else {
                 print(AgentSkill.markdown)
             }

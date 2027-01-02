@@ -292,6 +292,25 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    func chooseCustomDevFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Add Developer Folder to Vital"
+        panel.message = "Vital will audit rebuildable build caches and stale Git worktrees in this folder."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Add Folder"
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            _ = try VitalConfig.addDevRoot(url.path)
+            show(toast: "Added \(url.lastPathComponent) to developer folders.")
+            storage.rescanClutter(busy: snapshot.band != .calm)
+        } catch {
+            show(toast: "Could not update config.json: \(error.localizedDescription)")
+        }
+    }
+
     func icon(forBundle bundlePath: String) -> NSImage {
         let key = bundlePath as NSString
         if let cached = icons.object(forKey: key) { return cached }

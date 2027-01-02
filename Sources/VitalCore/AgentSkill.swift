@@ -1,6 +1,7 @@
 import Foundation
+import Darwin
 
-/// Zero-weight `SKILL.md` generator and installer for coding agents (Claude Code, Codex, etc.).
+/// Zero-weight `SKILL.md` generator and installer for coding agents (Claude Code, Codex, Gemini CLI, OpenCode, Cursor, etc.).
 public enum AgentSkill {
     public static let markdown = """
     ---
@@ -10,7 +11,8 @@ public enum AgentSkill {
 
     # Vital — Host Mac Awareness
 
-    Use `vital` whenever checking Mac health, resource headroom before heavy parallel builds/tests, port conflicts, running agents, or disk clutter:
+    Use `vital` whenever checking Mac health, resource headroom before heavy parallel builds/tests, port conflicts, running agents, or disk clutter.
+    If `vital` is not on `PATH` (e.g. DMG install), invoke `/Applications/Vital.app/Contents/MacOS/Vital` with the same subcommands:
 
     - **Pre-flight headroom (RAM/swap/thermals/parallelism):**
       `vital budget --json`
@@ -33,8 +35,12 @@ public enum AgentSkill {
     """
 
     public struct InstallResult: Codable, Equatable, Sendable {
+        public var agentName: String
         public var path: String
         public var status: String   // "installed", "skipped_exists", "failed"
+        public init(agentName: String = "", path: String, status: String) {
+            self.agentName = agentName; self.path = path; self.status = status
+        }
     }
 
     public enum CLIStatus: Equatable, Sendable {
@@ -43,12 +49,17 @@ public enum AgentSkill {
         case missing
     }
 
-    /// Checks whether a `vital` binary on PATH (or Homebrew prefix) exists and supports the agent subcommands (`budget`).
-    public static func checkCLIOnPath() -> CLIStatus {
+    public enum CLIInstallResult: Equatable, Sendable {
+        case installed(path: String, onPath: Bool)
+        case failed(String)
+    }
+
+    /// Checks whether a `vital` binary on PATH (or Homebrew / `~/.local/bin`) exists and supports the agent subcommands (`budget`).
+    public static func checkCLIOnPath(home: String = NSHomeDirectory()) -> CLIStatus {
         let fm = FileManager.default
         let envPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":").map(String.init)
-        let candidates = envPaths + ["/opt/homebrew/bin", "/usr/local/bin"]
+        let candidates = envPaths + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
         var foundPath: String?
         for dir in candidates {
             let p = (dir as NSString).appendingPathComponent("vital")
@@ -75,13 +86,48 @@ public enum AgentSkill {
         }
     }
 
-    /// Installs `SKILL.md` into detected coding-agent skill directories (`~/.claude/skills/vital`, `~/.codex/skills/vital`).
+    /// Symlinks `~/.local/bin/vital` to the currently running `Vital` executable (no sudo required).
+    public static func installCLISymlink(home: String = NSHomeDirectory(), executablePath: String? = nil) -> CLIInstallResult {
+        let target: String
+        if let executablePath, !executablePath.isEmpty {
+            target = executablePath
+        } else {
+            var size: UInt32 = 0
+            _NSGetExecutablePath(nil, &size)
+            var buf = [CChar](repeating: 0, count: Int(size))
+            guard _NSGetExecutablePath(&buf, &size) == 0, let real = realpath(buf, nil) else {
+                return .failed("Could not resolve Vital executable path.")
+            }
+            defer { free(real) }
+            target = String(cString: real)
+        }
+        let fm = FileManager.default
+        let binDir = home + "/.local/bin"
+        let linkPath = binDir + "/vital"
+        do {
+            try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: linkPath) || (try? fm.attributesOfItem(atPath: linkPath)) != nil {
+                try fm.removeItem(atPath: linkPath)
+            }
+            try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
+            let envPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            let onPath = envPaths.contains { VitalConfig.normalizePath($0, home: home) == VitalConfig.normalizePath(binDir, home: home) }
+            return .installed(path: linkPath, onPath: onPath)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Installs `SKILL.md` into detected coding-agent skill directories (Claude Code, Codex, Gemini CLI, OpenCode, Cursor).
     /// Never overwrites an existing skill file unless `force` is true.
     public static func install(home: String = NSHomeDirectory(), force: Bool = false) -> [InstallResult] {
         let fm = FileManager.default
-        let targets = [
-            (root: home + "/.claude", skillDir: home + "/.claude/skills/vital"),
-            (root: home + "/.codex", skillDir: home + "/.codex/skills/vital"),
+        let targets: [(name: String, root: String, skillDir: String)] = [
+            ("Claude Code", home + "/.claude", home + "/.claude/skills/vital"),
+            ("Codex", home + "/.codex", home + "/.codex/skills/vital"),
+            ("Gemini CLI", home + "/.gemini", home + "/.gemini/skills/vital"),
+            ("OpenCode", home + "/.config/opencode", home + "/.config/opencode/skills/vital"),
+            ("Cursor", home + "/.cursor", home + "/.cursor/skills/vital"),
         ]
         let detected = targets.filter { fm.fileExists(atPath: $0.root) }
         let selected = detected.isEmpty ? [targets[0]] : detected
@@ -89,15 +135,15 @@ public enum AgentSkill {
         for t in selected {
             let fileURL = URL(fileURLWithPath: t.skillDir).appendingPathComponent("SKILL.md")
             if fm.fileExists(atPath: fileURL.path) && !force {
-                results.append(InstallResult(path: fileURL.path, status: "skipped_exists"))
+                results.append(InstallResult(agentName: t.name, path: fileURL.path, status: "skipped_exists"))
                 continue
             }
             do {
                 try fm.createDirectory(atPath: t.skillDir, withIntermediateDirectories: true)
                 try Data(markdown.utf8).write(to: fileURL, options: .atomic)
-                results.append(InstallResult(path: fileURL.path, status: "installed"))
+                results.append(InstallResult(agentName: t.name, path: fileURL.path, status: "installed"))
             } catch {
-                results.append(InstallResult(path: fileURL.path, status: "failed"))
+                results.append(InstallResult(agentName: t.name, path: fileURL.path, status: "failed"))
             }
         }
         return results

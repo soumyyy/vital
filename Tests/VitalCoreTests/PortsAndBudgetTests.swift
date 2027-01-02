@@ -113,3 +113,42 @@ import Testing
     if let fd2 { RunGate.release(fd: fd2) }
     if let fd4 { RunGate.release(fd: fd4) }
 }
+
+@Test func universalDefaultsSkillAgentsAndConfigAddDevRoot() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("vital-univ-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+
+    // 1. Generic `node` runtime must NOT lock npm/pnpm/Yarn caches.
+    #expect(ClutterAudit.owningToolsByCacheName["npm cache"]?.contains("node") == false)
+    #expect(ClutterAudit.owningToolsByCacheName["pnpm store"]?.contains("node") == false)
+    #expect(ClutterAudit.owningToolsByCacheName["pip cache"]?.contains("python3") == false)
+    #expect(ClutterAudit.owningToolsByCacheName["npm cache"]?.contains("npm") == true)
+
+    // 2. AgentSkill detects Cursor, Gemini CLI, and OpenCode homes.
+    try fm.createDirectory(at: tmp.appendingPathComponent(".cursor"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: tmp.appendingPathComponent(".gemini"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: tmp.appendingPathComponent(".config/opencode"), withIntermediateDirectories: true)
+    let installed = AgentSkill.install(home: tmp.path, force: false)
+    let names = Set(installed.map(\.agentName))
+    #expect(names == Set(["Cursor", "Gemini CLI", "OpenCode"]))
+    #expect(installed.allSatisfy { $0.status == "installed" })
+
+    // 3. AgentSkill.installCLISymlink creates ~/.local/bin/vital cleanly.
+    let cliRes = AgentSkill.installCLISymlink(home: tmp.path, executablePath: "/bin/echo")
+    if case .installed(let linkPath, _) = cliRes {
+        #expect(linkPath == tmp.path + "/.local/bin/vital")
+        #expect(fm.fileExists(atPath: linkPath))
+    } else {
+        Issue.record("Expected CLI symlink installation to succeed")
+    }
+
+    // 4. VitalConfig.addDevRoot preserves existing staleDays/excludePaths.
+    let custom = tmp.appendingPathComponent("my-repos")
+    try fm.createDirectory(at: custom, withIntermediateDirectories: true)
+    try VitalConfig.save(VitalConfig(devRoots: nil, excludePaths: ["~/keep"], staleDays: 14), home: tmp.path)
+    let updated = try VitalConfig.addDevRoot(custom.path, home: tmp.path)
+    #expect(updated.staleDays == 14)
+    #expect(updated.excludePaths == ["~/keep"])
+    #expect(updated.devRoots?.contains(VitalConfig.normalizePath(custom.path, home: tmp.path)) == true)
+}

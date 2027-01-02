@@ -632,13 +632,18 @@ struct StorageBreakdownView: View {
             }
             if let report = store.clutter, (!report.items.isEmpty || report.configError != nil) {
                 SectionLabel(title: "Reclaimable") {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         if store.scanningClutter { ProgressView().controlSize(.mini) }
                         if report.configError != nil {
                             Text("Config error").foregroundStyle(Palette.orange)
                         } else {
                             Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
                         }
+                        Button("+ Folder") { model.chooseCustomDevFolder() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .help("Add a custom developer folder to scan for build caches and worktrees")
                     }
                 }
                 ReclaimableCard(model: model, report: report)

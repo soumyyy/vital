@@ -239,7 +239,8 @@ struct FloatingPill: View {
                         Label("Read 24h CPU, memory & heat history", systemImage: "clock.arrow.circlepath").disabled(true)
                     }
                     Divider()
-                    Button("Install for Claude Code & Codex") { installAgentSkill() }
+                    Button("Install for Detected Agents") { installAgentSkill() }
+                    Button("Install `vital` CLI (~/.local/bin)") { installVitalCLI() }
                     Button("Copy SKILL.md") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(AgentSkill.markdown, forType: .string)
@@ -278,17 +279,30 @@ struct FloatingPill: View {
         let cliNote: String = {
             switch AgentSkill.checkCLIOnPath() {
             case .ready: return ""
-            case .outdated(let p): return " Note: \(p) is outdated — update your vital link."
-            case .missing: return " Note: add Vital's CLI to PATH so agents can run `vital`."
+            case .outdated(let p): return " Note: \(p) is outdated — click Install `vital` CLI."
+            case .missing: return " Note: click Install `vital` CLI so agents can run `vital`."
             }
         }()
         if !installed.isEmpty {
-            let names = installed.map { $0.path.contains(".codex") ? "Codex" : "Claude Code" }.joined(separator: " & ")
+            let names = installed.map { $0.agentName.isEmpty ? $0.path : $0.agentName }.joined(separator: ", ")
             model.show(toast: "Installed Vital skill for \(names).\(cliNote)")
         } else if !skipped.isEmpty {
             model.show(toast: "Vital skill already installed (run `vital skill install --force` to overwrite).\(cliNote)")
         } else {
             model.show(toast: "Could not write SKILL.md. Try Copy SKILL.md instead.")
+        }
+    }
+
+    private func installVitalCLI() {
+        switch AgentSkill.installCLISymlink() {
+        case .installed(let path, let onPath):
+            if onPath {
+                model.show(toast: "Installed `vital` CLI at \(path).")
+            } else {
+                model.show(toast: "Linked \(path). Add ~/.local/bin to PATH to run `vital` anywhere.")
+            }
+        case .failed(let msg):
+            model.show(toast: "Could not install `vital` CLI: \(msg)")
         }
     }
 

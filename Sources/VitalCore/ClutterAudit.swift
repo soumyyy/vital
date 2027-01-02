@@ -126,6 +126,32 @@ public struct VitalConfig: Codable, Equatable, Sendable {
         if case .loaded(let cfg) = loadChecked(home: home) { return cfg }
         return VitalConfig()
     }
+
+    public static func save(_ config: VitalConfig, home: String = NSHomeDirectory()) throws {
+        let url = defaultURL(home: home)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try enc.encode(config)
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// Adds a user-chosen developer root to `config.json` while preserving existing `excludePaths` and `staleDays`.
+    /// Seeds `devRoots` with the existing defaults on first customization so default folders aren't dropped.
+    public static func addDevRoot(_ path: String, home: String = NSHomeDirectory()) throws -> VitalConfig {
+        var cfg: VitalConfig
+        switch loadChecked(home: home) {
+        case .missing: cfg = VitalConfig()
+        case .loaded(let loaded): cfg = loaded
+        case .invalid(let msg): throw NSError(domain: "VitalConfig", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        let norm = normalizePath(path, home: home)
+        var roots = (cfg.devRoots ?? ClutterRegistry.defaultDevRoots(home: home)).map { normalizePath($0, home: home) }
+        if !roots.contains(norm) { roots.append(norm) }
+        cfg.devRoots = roots
+        try save(cfg, home: home)
+        return cfg
+    }
 }
 
 /// Declarative cache & project-artifact rules. Adding a new ecosystem is a single entry here.
@@ -191,8 +217,10 @@ public enum ClutterRegistry {
 
     /// Known non-TCC developer roots scanned by default when present (never Documents/Desktop/Downloads).
     public static func defaultDevRoots(home: String = NSHomeDirectory()) -> [String] {
-        let candidates = ["Developer", "Projects", "Code", "src", "workspace", ".claude/worktrees", ".codex", ".t3"]
-            .map { home + "/" + $0 }
+        let candidates = [
+            "Developer", "Projects", "Code", "src", "workspace", "repos", "dev", "work", "git",
+            ".claude/worktrees", ".codex", ".t3", ".cursor/worktrees"
+        ].map { home + "/" + $0 }
         return candidates.filter { FileManager.default.fileExists(atPath: $0) }
     }
 }
@@ -391,20 +419,22 @@ public enum ClutterAudit {
         return out
     }
 
+    /// Only actual package-manager / build-tool executables — never generic runtimes (`node`, `python3`, `java`, `ruby`)
+    /// so running a web dev server or editor helper doesn't permanently lock npm/pnpm/pip/Gradle caches.
     public static let owningToolsByCacheName: [String: [String]] = [
         "Xcode DerivedData": ["xcode", "xcodebuild", "swift-frontend", "sourcekit-lsp"],
         "CoreSimulator caches": ["xcode", "xcodebuild", "simulator", "simctl"],
         "SwiftPM cache": ["swift", "swift-package", "xcodebuild", "xcode"],
-        "CocoaPods cache": ["pod", "ruby"],
-        "npm cache": ["npm", "node"],
-        "pnpm store": ["pnpm", "node"],
-        "Yarn cache": ["yarn", "node"],
+        "CocoaPods cache": ["pod"],
+        "npm cache": ["npm"],
+        "pnpm store": ["pnpm"],
+        "Yarn cache": ["yarn"],
         "Bun install cache": ["bun"],
-        "pip cache": ["pip", "pip3", "python", "python3"],
+        "pip cache": ["pip", "pip3"],
         "uv cache": ["uv"],
         "Cargo registry cache": ["cargo", "rustc"],
         "Go build cache": ["go", "compile"],
-        "Gradle caches": ["gradle", "java"],
+        "Gradle caches": ["gradle", "gradlew"],
         "Homebrew cache": ["brew"],
     ]
 

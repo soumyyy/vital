@@ -23,8 +23,9 @@ enum PulseIcon {
             line.line(to: NSPoint(x: 9.6, y: mid - amplitude))
             line.line(to: NSPoint(x: 11.2, y: mid))
             line.line(to: NSPoint(x: 15, y: mid))
-            line.lineWidth = 2
-            line.lineJoinStyle = .round
+            line.lineWidth = 1.85
+            line.lineJoinStyle = .miter
+            line.miterLimit = 10
             line.lineCapStyle = .round
             // Punch the line out of the tile so the menu bar shows through.
             NSGraphicsContext.current?.compositingOperation = .destinationOut

@@ -17,6 +17,8 @@ final class PanelController {
     private var panel: GlassPanel?
     private var model: PanelModel?
     private var clickMonitor: Any?
+    private var panelObservers: [NSObjectProtocol] = []
+    private var menuTrackingCount = 0
     static let size = NSSize(width: 340, height: 600)       // width, and the tallest the panel gets
 
     init(appState: AppState) { self.appState = appState }
@@ -40,6 +42,7 @@ final class PanelController {
             self?.close()
         }
         self.panel = panel
+        self.menuTrackingCount = 0
         position(panel, below: button, height: model.maxHeight)
         model.onHeight = { [weak self] h in self?.resize(to: h) }
         panel.contentView?.layoutSubtreeIfNeeded()      // reports the content height, so the panel opens at its size
@@ -48,23 +51,44 @@ final class PanelController {
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak button] _ in
             Task { @MainActor in
                 guard let self else { return }
+                // Never close while a native menu/submenu (like the ••• menu) is tracking.
+                if self.menuTrackingCount > 0 { return }
+                let mouse = NSEvent.mouseLocation
+                // A non-activating panel can receive global mouse events for clicks inside its own frame or popups.
+                if let panel = self.panel, panel.frame.contains(mouse) { return }
+                if NSApp.windows.contains(where: { $0.isVisible && $0.frame.contains(mouse) }) { return }
                 // A status-item click can reach this monitor before the button's mouse-up action.
                 // Leave it to toggle(); closing here first would make that action reopen the panel.
                 if let button, let window = button.window {
                     let iconFrame = window.convertToScreen(button.convert(button.bounds, to: nil))
-                    if iconFrame.contains(NSEvent.mouseLocation) { return }
+                    if iconFrame.contains(mouse) { return }
                 }
                 self.close()
             }
         }
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: panel, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.close() }
-        }
+        let nc = NotificationCenter.default
+        panelObservers = [
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: panel, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.close() }
+            },
+            nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.menuTrackingCount += 1 }
+            },
+            nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.menuTrackingCount = max(0, self.menuTrackingCount - 1)
+                }
+            },
+        ]
     }
 
     func close() {
         guard panel != nil else { return }
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        for obs in panelObservers { NotificationCenter.default.removeObserver(obs) }
+        panelObservers = []
+        menuTrackingCount = 0
         appState.sampler.setMode(.closed)
         model?.close()
         model = nil

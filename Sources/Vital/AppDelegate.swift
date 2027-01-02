@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusController: StatusItemController?
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState?.pauseRegistry.resumeAll()
         appState?.saveHistory()
         appState?.fanController.stop()
     }
@@ -13,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installApplicationMenu()
         let state = AppState()
+        state.pauseRegistry.resumeAll()   // recover any processes left paused if Vital crashed previously
         state.fanController.resumeAfterUpdate()
         state.fanController.repairHelperIfStale()
         appState = state

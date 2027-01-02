@@ -51,27 +51,28 @@ func render(pixels: Int) -> NSBitmapImageRep {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let t = NSAffineTransform(); t.scale(by: CGFloat(pixels) / 1024); t.concat()
 
-    // Body: Apple icon grid, 824 of 1024.
+    // Body: Apple icon grid, 824 of 1024 — Pure Black with a crisp Tahoe glass rim.
     let body = NSRect(x: 100, y: 100, width: 824, height: 824)
     let shape = squircle(body)
-    shadow(0.30, blur: 30, dy: -14) { rgb(0x000000).setFill(); shape.fill() }
+    shadow(0.32, blur: 30, dy: -14) { rgb(0x000000).setFill(); shape.fill() }
     NSGraphicsContext.saveGraphicsState()
     shape.addClip()
-    NSGradient(colors: [rgb(0x4A4A4F), rgb(0x1E1E21), rgb(0x050506)])!.draw(in: body, angle: -70)
-    NSGradient(colors: [NSColor.white.withAlphaComponent(0.30), NSColor.white.withAlphaComponent(0)])!
-        .draw(fromCenter: NSPoint(x: 300, y: 900), radius: 0, toCenter: NSPoint(x: 300, y: 900), radius: 640, options: [])
+    NSGradient(colors: [rgb(0x141416), rgb(0x060607), rgb(0x000000)],
+               atLocations: [0.0, 0.4, 1.0], colorSpace: .sRGB)!
+        .draw(in: body, angle: -90)
     NSGraphicsContext.restoreGraphicsState()
-    rim(squircle(body.insetBy(dx: 3, dy: 3)), width: 6, in: body, top: 0.7, bottom: 0.05)
+    rim(squircle(body.insetBy(dx: 3, dy: 3)), width: 6, in: body, top: 0.48, bottom: 0.06)
 
-    // Heartbeat line.
+    // Razor-sharp mitered heartbeat wave.
     let y: CGFloat = 512
     let pulse = NSBezierPath()
-    pulse.move(to: NSPoint(x: 290, y: y))
-    for p in [(420, y), (468, y + 170), (556, y - 190), (606, y), (734, y)] as [(CGFloat, CGFloat)] {
+    pulse.move(to: NSPoint(x: 227, y: y))
+    for p in [(361, y), (441, y + 222), (567, y - 222), (647, y), (797, y)] as [(CGFloat, CGFloat)] {
         pulse.line(to: NSPoint(x: p.0, y: p.1))
     }
-    pulse.lineWidth = 64; pulse.lineJoinStyle = .round; pulse.lineCapStyle = .round
-    shadow(0.28, blur: 22, dy: -12) { NSColor.white.setStroke(); pulse.stroke() }
+    pulse.lineWidth = 57; pulse.lineJoinStyle = .miter; pulse.miterLimit = 10; pulse.lineCapStyle = .round
+    NSColor.white.setStroke()
+    pulse.stroke()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep

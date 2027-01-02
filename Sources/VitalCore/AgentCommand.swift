@@ -5,6 +5,12 @@ import Foundation
 public struct AgentCommand: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case status
+        case budget
+        case agents
+        case ports
+        case clutter(staleDays: Int?)
+        case run(command: [String], slots: Int?, timeoutSeconds: TimeInterval)
+        case skill(install: Bool, force: Bool)
         case apps(by: RankMetric, limit: Int, processes: Bool)
         case history(metric: HistoryMetric, window: TimeInterval)
         case help
@@ -25,7 +31,7 @@ public struct AgentCommand: Equatable, Sendable {
         }
     }
 
-    public static let commandNames = ["status", "apps", "history", "help", "version"]
+    public static let commandNames = ["status", "budget", "agents", "ports", "clutter", "run", "skill", "apps", "history", "help", "version"]
 
     /// True when the first argument names a command, or the program was started as `vital` (the lowercase link that
     /// Homebrew installs), so a typo there prints usage instead of opening the menu bar app. A normal launch never lands here.
@@ -41,6 +47,9 @@ public struct AgentCommand: Equatable, Sendable {
         var json = false
         var by: RankMetric = .cpu, limit = 10, processes = false
         var metric: HistoryMetric = .cpu, window: TimeInterval = 3600
+        var staleDays: Int? = nil, force = false
+        var runSlots: Int? = nil, runTimeout: TimeInterval = 600
+        var runCommand: [String] = []
         var positional: [String] = []
 
         func value(_ option: String, _ inline: String?) throws -> String {
@@ -50,10 +59,20 @@ public struct AgentCommand: Equatable, Sendable {
         }
 
         while let arg = rest.popFirst() {
+            if name == "run" && arg == "--" {
+                runCommand = Array(rest)
+                break
+            }
+            if name == "run" && !arg.hasPrefix("-") {
+                runCommand = [arg] + Array(rest)
+                break
+            }
             let parts = arg.split(separator: "=", maxSplits: 1).map(String.init)
             let option = parts[0], inline = parts.count > 1 ? parts[1] : nil
             switch option {
-            case "--json": json = true
+            case "--json":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                json = true
             case "--by" where name == "apps":
                 let v = try value(option, inline)
                 guard let m = ["cpu": RankMetric.cpu, "memory": .memory, "power": .power, "disk": .disk][v] else { throw ParseError.badValue(option: option, value: v) }
@@ -62,11 +81,28 @@ public struct AgentCommand: Equatable, Sendable {
                 let v = try value(option, inline)
                 guard let n = Int(v), (1...100).contains(n) else { throw ParseError.badValue(option: option, value: v) }
                 limit = n
-            case "--processes" where name == "apps": processes = true
+            case "--processes" where name == "apps":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                processes = true
             case "--range" where name == "history":
                 let v = try value(option, inline)
                 guard let w = parseWindow(v) else { throw ParseError.badValue(option: option, value: v) }
                 window = w
+            case "--stale" where name == "clutter":
+                let v = try value(option, inline)
+                guard let d = parseDays(v) else { throw ParseError.badValue(option: option, value: v) }
+                staleDays = d
+            case "--slots" where name == "run":
+                let v = try value(option, inline)
+                guard let n = Int(v), (1...16).contains(n) else { throw ParseError.badValue(option: option, value: v) }
+                runSlots = n
+            case "--timeout" where name == "run":
+                let v = try value(option, inline)
+                guard let s = Double(v), (1...86_400).contains(s) else { throw ParseError.badValue(option: option, value: v) }
+                runTimeout = s
+            case "--force" where name == "skill":
+                if let inline { throw ParseError.badValue(option: option, value: inline) }
+                force = true
             case let o where o.hasPrefix("-"): throw ParseError.unknownOption(o)
             default: positional.append(arg)
             }
@@ -74,6 +110,18 @@ public struct AgentCommand: Equatable, Sendable {
 
         switch name {
         case "status": return AgentCommand(kind: .status, json: json)
+        case "budget": return AgentCommand(kind: .budget, json: json)
+        case "agents": return AgentCommand(kind: .agents, json: json)
+        case "ports": return AgentCommand(kind: .ports, json: json)
+        case "clutter": return AgentCommand(kind: .clutter(staleDays: staleDays), json: json)
+        case "run":
+            guard !runCommand.isEmpty else { throw ParseError.missingValue("command") }
+            return AgentCommand(kind: .run(command: runCommand, slots: runSlots, timeoutSeconds: runTimeout), json: false)
+        case "skill":
+            guard positional.count <= 1 else { throw ParseError.unknownOption(positional[1]) }
+            let sub = positional.first ?? "print"
+            guard sub == "install" || sub == "print" else { throw ParseError.badValue(option: "action", value: sub) }
+            return AgentCommand(kind: .skill(install: sub == "install", force: force), json: json)
         case "apps": return AgentCommand(kind: .apps(by: by, limit: limit, processes: processes), json: json)
         case "history":
             if let m = positional.first {
@@ -94,11 +142,24 @@ public struct AgentCommand: Equatable, Sendable {
         return (300...86_400).contains(seconds) ? seconds : nil
     }
 
+    /// "7d", "14d", or plain integer days ("7"), 1..365.
+    public static func parseDays(_ text: String) -> Int? {
+        let stripped = text.hasSuffix("d") ? String(text.dropLast()) : text
+        guard let n = Int(stripped), (1...365).contains(n) else { return nil }
+        return n
+    }
+
     public static let usage = """
-    vital: what your Mac is doing, as text or JSON. Read-only.
+    vital: what your Mac is doing, as text or JSON. Never quits apps or changes system settings.
 
     Usage:
       vital status [--json]                          CPU, memory, storage, heat, fans, network, battery
+      vital budget [--json]                          Pre-flight headroom (RAM pressure, swap, parallelism)
+      vital agents [--json]                          Running coding agents, local AI runtimes, and leftovers
+      vital ports [--json]                           Listening local TCP ports and owning processes
+      vital clutter [--stale 7d] [--json]            Rebuildable dev caches and stale git worktrees
+      vital run [--slots N] [--timeout S] -- <cmd>   Run a heavy command through a budget-aware flock slot
+      vital skill [install [--force] | print]        Install or print SKILL.md for coding agents
       vital apps [--by cpu|memory|power|disk]        Apps ranked by one vital, helpers included
                  [-n 10] [--processes] [--json]
       vital history [cpu|memory|heat|down|up]        The last hours, from the 24 hour record

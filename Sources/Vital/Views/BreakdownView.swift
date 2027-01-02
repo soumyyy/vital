@@ -12,6 +12,7 @@ struct SectionLabel<Trailing: View>: View {
             trailing.font(Typo.small).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 4)
+        .padding(.top, 6)
     }
 }
 
@@ -19,7 +20,7 @@ extension SectionLabel where Trailing == EmptyView {
     init(_ title: String) { self.title = title; self.trailing = EmptyView() }
 }
 
-/// The apps using the most of the selected vital (folders, for Storage).
+/// The apps using the most of the selected vital (delegates Storage and Agents to their dedicated views).
 struct BreakdownView: View {
     @ObservedObject var model: PanelModel
     static let shortCount = 6, longCount = 12
@@ -27,6 +28,8 @@ struct BreakdownView: View {
     var body: some View {
         if model.tab == .storage {
             StorageBreakdownView(model: model)
+        } else if model.tab == .agents {
+            AgentsBreakdownView(model: model)
         } else if !model.snapshot.hasProcessData {
             // Same height as the list it stands in for, so the panel does not jump when apps arrive.
             VStack(alignment: .leading, spacing: 6) {
@@ -34,26 +37,39 @@ struct BreakdownView: View {
                     .frame(maxWidth: .infinity).frame(height: CGFloat(Self.shortCount) * 32).card()
             }
         } else {
-            // On Heat, rows that round to 0.0 W say nothing.
-            let all = model.tab == .heat ? model.ranked.filter { ($0.watts ?? 0) >= 0.05 } : model.ranked
-            let apps = all.filter { !$0.isAggregate }
+            // On Heat, rows that round to 0.0 W say nothing. On Memory, hide groups whose processes are
+            // already shown in LeftoversRow so leftovers are never listed twice.
+            let leftoverKeys: Set<ProcessKey> = model.tab == .memory ? Set(model.leftovers.flatMap { $0.members.map(\.key) }) : []
+            let all = (model.tab == .heat ? model.ranked.filter { ($0.watts ?? 0) >= 0.05 } : model.ranked)
+                .filter { g in g.isAggregate || leftoverKeys.isEmpty || !g.processes.allSatisfy { leftoverKeys.contains($0.key) } }
+            let apps = all.filter { !$0.isAggregate && !$0.isSystemManaged }
+            let systemManaged = all.filter { !$0.isAggregate && $0.isSystemManaged }
             let groups = Array(apps.prefix(model.showAll ? Self.longCount : Self.shortCount))
             let system = model.tab == .heat ? nil : all.first { $0.isAggregate }
             VStack(alignment: .leading, spacing: 6) {
                 VStack(spacing: 0) {
-                    if groups.isEmpty {
+                    if model.tab == .memory, !model.leftovers.isEmpty {
+                        LeftoversRow(model: model, trees: model.leftovers)
+                        Divider().opacity(0.35).padding(.vertical, 3)
+                    }
+                    if groups.isEmpty && systemManaged.isEmpty {
                         Text("No app is drawing noticeable power.").font(Typo.small).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                     }
                     ForEach(groups) { g in GroupRow(model: model, group: g) }
                     if apps.count > Self.shortCount {
-                        Button(model.showAll ? "Show fewer" : "Show more") { model.showAll.toggle() }
+                        Button(model.showAll ? "Show fewer" : "Show more") {
+                            model.cancelConfirm()
+                            model.showAll.toggle()
+                        }
                             .buttonStyle(.plain).focusEffectDisabled()
                             .font(Typo.small).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.leading, 30).padding(.vertical, 6)
                     }
-                    if let system { GroupRow(model: model, group: system) }      // macOS itself: last, and quieter
+                    if !systemManaged.isEmpty || (system != nil && (model.tab == .memory ? system!.footprintBytes > 0 : system!.cpuCores >= 0.005)) {
+                        SystemManagedRow(model: model, managed: systemManaged, aggregate: system)
+                    }
                 }
                 .card()
             }
@@ -81,15 +97,21 @@ struct GroupRow: View {
                         Image(nsImage: model.icon(for: group)).resizable().frame(width: 20, height: 20)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 6) {
-                            Text(group.name).font(Typo.mediumBold).lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(group.name).font(Typo.mediumBold).lineLimit(1).layoutPriority(1)
                                 .foregroundStyle(group.isAggregate ? .secondary : .primary)
-                            if let label = processLabel {
-                                Text(label).font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                            if model.tab == .memory, let rate = group.maxGrowthBytesPerMinute {
+                                Text("+\(Format.bytes(UInt64(rate), base: .binary))/m")
+                                    .font(Typo.small).foregroundStyle(Palette.orange).lineLimit(1).fixedSize()
+                            } else if !group.isAggregate && group.processes.count > 1 {
+                                Text("×\(group.processes.count)")
+                                    .font(Typo.small).foregroundStyle(.tertiary).monospacedDigit().fixedSize()
+                                    .accessibilityLabel("\(group.processes.count) processes")
                             }
                         }
                         if hung { Text("Not responding").font(Typo.small).foregroundStyle(Palette.red) }
                     }
+                    .layoutPriority(1)
                     Spacer(minLength: 4)
                     Text(value).font(Typo.medium).monospacedDigit()
                         .foregroundStyle(group.isAggregate ? .secondary : .primary)
@@ -118,7 +140,7 @@ struct GroupRow: View {
         case .cpu: return approx + Format.cpuShare(cores: group.cpuCores, coreCount: coreCount)
         case .memory: return approx + Format.bytes(group.footprintBytes, base: .binary)
         case .heat: return group.watts.map { String(format: "%.1f W", $0) } ?? "n/a"
-        case .storage: return ""
+        case .storage, .agents: return ""
         }
     }
 
@@ -158,7 +180,7 @@ struct GroupRow: View {
                 .help("\(Format.ofOneCore(k.cpuCores)), as Activity Monitor shows it")
         case .memory: Text(Format.bytes(k.footprintBytes, base: .binary)).monospacedDigit()
         case .heat: Text(k.watts.map { String(format: "%.1f W", $0) } ?? "n/a").monospacedDigit()
-        case .storage: EmptyView()
+        case .storage, .agents: EmptyView()
         }
     }
 
@@ -168,11 +190,232 @@ struct GroupRow: View {
         } else if group.isProtected {
             Label("Protected: Vital will not quit this", systemImage: "lock.fill")
         } else {
+            let countNote = PendingAction.processCount(group.processes.count).map { "\($0) will close. " } ?? ""
+            let quitArmed = model.inlineConfirm?.id == "quit:\(group.id)"
+            let forceArmed = model.inlineConfirm?.id == "force:\(group.id)"
             HStack(spacing: 8) {
                 Spacer()
-                Button("Quit") { model.request(.quit, [group]) }.buttonStyle(PillButton())
-                Button("Force Quit") { model.request(.force, [group]) }.buttonStyle(PillButton(destructive: true))
+                InlineActionButton(
+                    model: model,
+                    id: "quit:\(group.id)",
+                    label: "Quit",
+                    confirmLabel: "Confirm",
+                    busyLabel: "Quitting…",
+                    title: "Quit \(group.name)?",
+                    detail: countNote + "The app can ask you to save first.",
+                    destructive: false
+                ) { model.quitGroup(group, force: false, actionID: "quit:\(group.id)") }
+                .opacity(forceArmed ? 0 : 1)
+                .disabled(forceArmed)
+
+                InlineActionButton(
+                    model: model,
+                    id: "force:\(group.id)",
+                    label: "Force Quit",
+                    confirmLabel: "Confirm Force",
+                    busyLabel: "Stopping…",
+                    title: "Force Quit \(group.name)?",
+                    detail: countNote + "Unsaved work will be lost.",
+                    destructive: true
+                ) { model.quitGroup(group, force: true, actionID: "force:\(group.id)") }
+                .opacity(quitArmed ? 0 : 1)
+                .disabled(quitArmed)
             }
+        }
+    }
+}
+
+/// Collapsed-by-default leftover background processes row on the Memory and Agents tabs.
+struct LeftoversRow: View {
+    @ObservedObject var model: PanelModel
+    let trees: [LeftoverTree]
+
+    private let rowID = "memory:leftovers"
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+    private var totalBytes: UInt64 { trees.reduce(0) { $0 + $1.footprintBytes } }
+    private var confirmed: [LeftoverTree] { trees.filter { $0.confidence == .confirmed && !$0.isProtected } }
+
+    private var totalProcessCount: Int { trees.reduce(0) { $0 + $1.members.count } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.orange)
+                        .frame(width: 20, height: 20)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.orange.opacity(0.16)))
+                    HStack(spacing: 6) {
+                        Text("Leftover background").font(Typo.mediumBold).lineLimit(1)
+                        Text("\(totalProcessCount) \(totalProcessCount == 1 ? "process" : "processes")")
+                            .font(Typo.small).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    Text(Format.bytes(totalBytes, base: .binary)).font(Typo.medium).monospacedDigit()
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(trees) { t in
+                        HStack(spacing: 6) {
+                            Text(t.name).lineLimit(1).foregroundStyle(.primary)
+                            Text(t.confidence == .confirmed ? "detached" : "likely")
+                                .font(.system(size: 10)).foregroundStyle(t.confidence == .confirmed ? Palette.orange : .secondary)
+                            Spacer(minLength: 4)
+                            Text(Format.bytes(t.footprintBytes, base: .binary)).monospacedDigit()
+                            if !t.isProtected {
+                                let lid = "leftover:\(t.root.pid):\(t.root.start)"
+                                let needsForce = model.stubbornIDs.contains(lid)
+                                InlineActionButton(
+                                    model: model,
+                                    id: lid,
+                                    label: needsForce ? "Force" : "Quit",
+                                    confirmLabel: needsForce ? "Confirm Force" : "Confirm",
+                                    busyLabel: needsForce ? "Forcing…" : "Quitting…",
+                                    title: needsForce ? "Force quit \(t.name)?" : "Quit \(t.name)?",
+                                    detail: needsForce ? "Immediately kills \(t.members.count) process\(t.members.count == 1 ? "" : "es")." : (t.formerOwner.map { "Detached after \($0) exited." } ?? "Using \(Format.bytes(t.footprintBytes, base: .binary))."),
+                                    destructive: true,
+                                    translucent: !needsForce
+                                ) { model.quitLeftovers([t], force: needsForce, actionID: lid) }
+                            }
+                        }
+                    }
+                    if confirmed.count > 1 {
+                        let bytes = confirmed.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+                        HStack {
+                            Spacer()
+                            InlineActionButton(
+                                model: model,
+                                id: "leftover:allConfirmed",
+                                label: "Quit \(confirmed.count) confirmed",
+                                confirmLabel: "Confirm Quit",
+                                busyLabel: "Quitting…",
+                                title: "Quit \(confirmed.count) detached processes?",
+                                detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
+                                destructive: true,
+                                translucent: true
+                            ) { model.quitLeftovers(confirmed, actionID: "leftover:allConfirmed") }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 30).padding(.bottom, 8)
+            }
+        }
+    }
+}
+
+/// Expandable "macOS & System" row folding un-actionable Apple CoreServices & background daemons
+/// (loginwindow, ControlCenter, Spotlight, mediaanalysisd, etc.) alongside the root/system remainder.
+struct SystemManagedRow: View {
+    @ObservedObject var model: PanelModel
+    let managed: [AppGroup]
+    let aggregate: AppGroup?
+
+    private var rowID: String { "system:\(model.tab.rawValue)" }
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+    private var expandable: Bool { !managed.isEmpty }
+    private var coreCount: Int { model.snapshot.cpu?.perCore.count ?? 1 }
+
+    private var totalCPU: Double {
+        managed.reduce(0) { $0 + $1.cpuCores } + (aggregate?.cpuCores ?? 0)
+    }
+    private var totalBytes: UInt64 {
+        managed.reduce(0) { $0 + $1.footprintBytes } + (aggregate?.footprintBytes ?? 0)
+    }
+    private var totalWatts: Double {
+        managed.compactMap(\.watts).reduce(0, +)
+    }
+
+    private var formattedTotal: String {
+        let approx = (aggregate != nil && ((model.tab == .memory && aggregate!.footprintBytes > 0) || (model.tab == .cpu && aggregate!.cpuCores >= 0.005))) ? "≈ " : ""
+        switch model.tab {
+        case .cpu: return approx + Format.cpuShare(cores: totalCPU, coreCount: coreCount)
+        case .memory: return approx + Format.bytes(totalBytes, base: .binary)
+        case .heat: return String(format: "%.1f W", totalWatts)
+        case .storage, .agents: return ""
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                guard expandable else { return }
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape.2")
+                        .font(.system(size: 13)).frame(width: 20, height: 20)
+                        .foregroundStyle(Color.primary.opacity(0.55))
+                    HStack(spacing: 5) {
+                        Text("macOS & System").font(Typo.mediumBold).foregroundStyle(.secondary).lineLimit(1)
+                        if managed.count > 1 {
+                            Text("×\(managed.count)").font(Typo.small).foregroundStyle(.tertiary).monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text(formattedTotal).font(Typo.medium).monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .opacity(expandable ? 1 : 0)
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(managed.prefix(6)) { g in
+                        HStack(spacing: 6) {
+                            Text(g.name).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(valueText(g)).monospacedDigit()
+                        }
+                    }
+                    if managed.count > 6 {
+                        Text("+ \(managed.count - 6) more").foregroundStyle(.tertiary)
+                    }
+                    if let agg = aggregate, (model.tab == .memory ? agg.footprintBytes > 0 : agg.cpuCores >= 0.005) {
+                        HStack(spacing: 6) {
+                            Text("Other system").lineLimit(1).foregroundStyle(.tertiary)
+                            Spacer(minLength: 4)
+                            Text(model.tab == .memory
+                                 ? "≈ \(Format.bytes(agg.footprintBytes, base: .binary))"
+                                 : "≈ \(Format.cpuShare(cores: agg.cpuCores, coreCount: coreCount))")
+                            .monospacedDigit().foregroundStyle(.tertiary)
+                        }
+                    }
+                    Label("Managed by macOS", systemImage: "lock.fill")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .padding(.top, 2)
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 30).padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func valueText(_ g: AppGroup) -> String {
+        switch model.tab {
+        case .cpu: return Format.cpuShare(cores: g.cpuCores, coreCount: coreCount)
+        case .memory: return Format.bytes(g.footprintBytes, base: .binary)
+        case .heat: return g.watts.map { String(format: "%.1f W", $0) } ?? "n/a"
+        case .storage, .agents: return ""
         }
     }
 }
@@ -188,198 +431,6 @@ struct PillButton: ButtonStyle {
             .background(Capsule().fill(destructive ? Palette.red.opacity(translucent ? 0.14 : 0.75) : (prominent ? Palette.blue : Color.primary.opacity(0.14))))
             .foregroundStyle(destructive && translucent ? Palette.red : (destructive || prominent ? Color.white : Color.primary))
             .opacity(configuration.isPressed ? 0.7 : 1)
-    }
-}
-
-struct StorageBreakdownView: View {
-    @ObservedObject var model: PanelModel
-    @ObservedObject var store: StorageStore
-
-    init(model: PanelModel) {
-        self.model = model
-        self.store = model.storage
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let capacity = store.capacity ?? model.snapshot.storage {
-                StorageCapacityCard(reading: capacity)
-            }
-            SectionLabel(title: "Folders on this Mac") { ScanProgress(store: store) }
-            if let b = store.breakdown {
-                let used = (store.capacity ?? model.snapshot.storage)?.usedBytes ?? 0
-                VStack(spacing: 0) {
-                    ForEach(ordered(b.categories)) { c in CategoryRow(model: model, category: c) }
-                    if b.isComplete {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("Other & unmeasured").font(Typo.mediumBold).foregroundStyle(.secondary)
-                            Spacer()
-                            Text(Format.bytes(b.otherBytes(usedBytes: used), base: .decimal)).font(Typo.medium).monospacedDigit()
-                                .foregroundStyle(.secondary)
-                            Color.clear.frame(width: 9, height: 1)     // lines up with the chevrons above
-                        }
-                        .padding(.vertical, 6)
-                        .help("Space not accounted for by this scan, including snapshots, other users and unreadable or unscanned folders. Folder totals may differ because APFS shares file data and macOS includes reclaimable space in available storage.")
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-                .card()
-            }
-        }
-        .animation(.easeOut(duration: 0.2), value: store.breakdown?.doneCount)
-    }
-
-    /// Finished categories by size, then the one being scanned, then those waiting.
-    private func ordered(_ cats: [StorageCategory]) -> [StorageCategory] {
-        let rank: (ScanStatus) -> Int = { $0 == .done ? 0 : ($0 == .scanning ? 1 : ($0 == .waiting ? 2 : 3)) }
-        return cats.enumerated().sorted { a, b in
-            let ra = rank(a.element.status), rb = rank(b.element.status)
-            if ra != rb { return ra < rb }
-            if ra == 0 && a.element.bytes != b.element.bytes { return a.element.bytes > b.element.bytes }
-            return a.offset < b.offset
-        }.map(\.element)
-    }
-}
-
-/// Capacity comes from macOS, independently of the partial folder scan below.
-struct StorageCapacityCard: View {
-    let reading: StorageReading
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Mac storage").font(Typo.mediumBold)
-                Spacer()
-                Text("\(Format.bytes(reading.totalBytes, base: .decimal)) total")
-                    .font(Typo.small).foregroundStyle(.secondary).monospacedDigit()
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(Format.bytes(reading.availableBytes, base: .decimal)).font(Typo.large).monospacedDigit()
-                Text("available").font(Typo.small).foregroundStyle(.secondary)
-                Spacer()
-            }
-            Meter(fraction: reading.usedFraction, level: Health.storage(usedFraction: reading.usedFraction))
-                .frame(height: 6)
-            HStack {
-                Text("\(Format.bytes(reading.usedBytes, base: .decimal)) used")
-                Spacer()
-                Text("\(Format.percent(reading.usedFraction)) full")
-            }
-            .font(Typo.small).foregroundStyle(.secondary).monospacedDigit()
-            Text("Startup disk · Available includes space macOS can reclaim.")
-                .font(Typo.small).foregroundStyle(.secondary)
-            Button("Open macOS Storage…") {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.Storage")!)
-            }
-            .buttonStyle(PillButton())
-        }
-        .card()
-        .accessibilityElement(children: .contain)
-    }
-}
-
-/// Scan progress, or when the folders were last measured.
-struct ScanProgress: View {
-    @ObservedObject var store: StorageStore
-    var body: some View {
-        HStack(spacing: 5) {
-            if store.scanning {
-                ProgressView().controlSize(.mini)
-                Text("Measuring \(store.breakdown?.doneCount ?? 0) of \(store.breakdown?.scannableCount ?? 0)")
-            } else if let b = store.breakdown, b.isComplete {
-                Text("Measured \(ago(b.scannedAt))")
-            }
-        }
-        .monospacedDigit()
-    }
-
-    private func ago(_ d: Date) -> String {
-        let s = Date().timeIntervalSince(d)
-        if s < 60 { return "just now" }
-        let m = Int(s / 60)
-        return m == 1 ? "1 min ago" : "\(m) min ago"
-    }
-}
-
-struct CategoryRow: View {
-    @ObservedObject var model: PanelModel
-    let category: StorageCategory
-
-    private var isOpen: Bool { model.expanded.contains("storage:" + category.name) }
-    private var expandable: Bool { category.status == .done && !category.top.isEmpty }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Button {
-                guard expandable else { return }
-                let id = "storage:" + category.name
-                if isOpen { model.expanded.remove(id) } else { model.expanded.insert(id) }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(category.name).font(Typo.mediumBold)
-                        .foregroundStyle(category.status == .waiting || category.status == .skipped ? .secondary : .primary)
-                    if category.partial && category.status == .done {
-                        Image(systemName: "lock.fill").font(.system(size: 9)).foregroundStyle(Palette.faint)
-                            .help("Some folders here could not be read")
-                    }
-                    Spacer()
-                    value
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.faint)
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                        .opacity(expandable ? 1 : 0)
-                }
-                .padding(.vertical, 6).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .accessibilityElement(children: .combine)
-            .accessibilityValue(accessibilityValue)
-            if isOpen {
-                ForEach(category.top) { f in
-                    HStack {
-                        Text((f.path as NSString).lastPathComponent).lineLimit(1)
-                        Spacer()
-                        Text(Format.bytes(f.bytes, base: .decimal)).monospacedDigit()
-                        Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f.path)]) } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
-                        .buttonStyle(.plain).help("Reveal in Finder").accessibilityLabel("Reveal \((f.path as NSString).lastPathComponent) in Finder")
-                    }
-                    .font(Typo.small).foregroundStyle(.secondary).padding(.leading, 12).padding(.bottom, 4)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var value: some View {
-        switch category.status {
-        case .waiting:
-            Text("Waiting").font(Typo.small).foregroundStyle(.tertiary)
-        case .scanning:
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini)
-                Text(Format.bytes(category.bytes, base: .decimal) + "…").font(Typo.medium).foregroundStyle(.secondary).monospacedDigit()
-            }
-        case .skipped:
-            Button("Scan") { model.storage.allow(category.name, busy: model.snapshot.band != .calm) }
-                .buttonStyle(PillButton())
-                .help("macOS will ask once for permission to read this folder")
-        case .done:
-            if category.bytes == 0 && category.partial {
-                Text("Not readable").font(Typo.small).foregroundStyle(.secondary)
-            } else {
-                Text(Format.bytes(category.bytes, base: .decimal)).font(Typo.medium).monospacedDigit()
-            }
-        }
-    }
-
-    private var accessibilityValue: String {
-        switch category.status {
-        case .waiting: return "waiting"
-        case .scanning: return "measuring, \(Format.bytes(category.bytes, base: .decimal)) so far"
-        case .skipped: return "not scanned, private folder. Choose Scan to include it"
-        case .done: return Format.bytes(category.bytes, base: .decimal) + (category.partial ? ", partial" : "")
-        }
     }
 }
 

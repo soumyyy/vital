@@ -64,6 +64,64 @@ public enum AgentReport {
         public var systemAndOtherUsers: Other?
     }
 
+    public struct Budget: Codable, Equatable {
+        public var schema: Int
+        public var generatedAt: String
+        public var memoryPressure: String
+        public var ramUsedBytes: UInt64?
+        public var ramTotalBytes: UInt64?
+        public var swapUsedBytes: UInt64?
+        public var cpuPercent: Double?
+        public var cores: Int?
+        public var thermalState: String
+        public var storageAvailableBytes: UInt64?
+        public var onBattery: Bool?
+        public var batteryPercent: Int?
+        public var recommendedParallelism: Int
+    }
+
+    public struct Ports: Codable, Equatable {
+        public var schema: Int
+        public var generatedAt: String
+        public var ports: [ListeningPort]
+    }
+
+    public struct Clutter: Codable, Equatable {
+        public var schema: Int
+        public var generatedAt: String
+        public var staleDays: Int
+        public var safeBytes: UInt64
+        public var totalBytes: UInt64
+        public var items: [ClutterItem]
+    }
+
+    public struct Agents: Codable, Equatable {
+        public struct AgentItem: Codable, Equatable {
+            public var name: String
+            public var kind: String
+            public var pid: Int32
+            public var host: String?
+            public var repo: String?
+            public var ports: [UInt16]
+            public var memoryBytes: UInt64
+            public var cpuPercent: Double
+            public var processCount: Int
+            public var keepingAwake: Bool
+        }
+        public struct LeftoverItem: Codable, Equatable {
+            public var name: String
+            public var confidence: String
+            public var pid: Int32
+            public var formerOwner: String?
+            public var memoryBytes: UInt64
+            public var processCount: Int
+        }
+        public var schema: Int
+        public var generatedAt: String
+        public var agents: [AgentItem]
+        public var leftovers: [LeftoverItem]
+    }
+
     public struct History: Codable, Equatable {
         public struct Stats: Codable, Equatable { public var mean: Double, peak: Double, low: Double, latest: Double }
         public var schema: Int
@@ -128,6 +186,61 @@ public enum AgentReport {
                     coreCount: cores, totalApps: real.count, apps: Array(apps), systemAndOtherUsers: other)
     }
 
+    public static func budget(_ s: Snapshot) -> Budget {
+        let pressure = s.memory?.pressure ?? .normal
+        let cores = s.cpu?.perCore.count ?? ProcessInfo.processInfo.processorCount
+        let ramGB = Double(s.memory?.totalBytes ?? 0) / 1_073_741_824
+        let thermal = s.thermal.state
+        var rec = max(1, cores / 2)
+        if ramGB > 0 && ramGB <= 9 { rec = min(rec, 2) }
+        if pressure == .critical || thermal >= .serious { rec = 1 }
+        else if pressure == .elevated || thermal == .fair { rec = min(rec, 2) }
+        else if (s.cpu?.total ?? 0) >= 0.7 { rec = min(rec, 2) }
+
+        return Budget(
+            schema: schema,
+            generatedAt: iso(s.date),
+            memoryPressure: ["normal", "elevated", "critical"][pressure.rawValue],
+            ramUsedBytes: s.memory?.usedBytes,
+            ramTotalBytes: s.memory?.totalBytes,
+            swapUsedBytes: s.memory?.swapUsedBytes,
+            cpuPercent: s.cpu.map { round1($0.total * 100) },
+            cores: s.cpu?.perCore.count,
+            thermalState: ["nominal", "fair", "serious", "critical"][thermal.rawValue],
+            storageAvailableBytes: s.storage?.availableBytes,
+            onBattery: s.battery.map { !$0.onPower },
+            batteryPercent: s.battery?.percent,
+            recommendedParallelism: max(1, rec)
+        )
+    }
+
+    public static func ports(_ list: [ListeningPort], at now: Date = Date()) -> Ports {
+        Ports(schema: schema, generatedAt: iso(now), ports: list)
+    }
+
+    public static func agents(_ s: Snapshot) -> Agents {
+        let ag = s.agents.map { a in
+            Agents.AgentItem(
+                name: a.name, kind: a.kind.rawValue, pid: a.root.pid,
+                host: a.hostName, repo: a.repoName, ports: a.ports,
+                memoryBytes: a.footprintBytes, cpuPercent: round1(a.cpuCores * 100),
+                processCount: a.members.count, keepingAwake: a.isKeepingAwake
+            )
+        }
+        let lo = s.leftovers.map { l in
+            Agents.LeftoverItem(
+                name: l.name, confidence: l.confidence.rawValue, pid: l.root.pid,
+                formerOwner: l.formerOwner, memoryBytes: l.footprintBytes, processCount: l.members.count
+            )
+        }
+        return Agents(schema: schema, generatedAt: iso(s.date), agents: ag, leftovers: lo)
+    }
+
+    public static func clutter(_ report: ClutterReport) -> Clutter {
+        Clutter(schema: schema, generatedAt: iso(report.generatedAt), staleDays: report.staleDays,
+                safeBytes: report.safeBytes, totalBytes: report.totalBytes, items: report.items)
+    }
+
     /// Up to `steps` values across `window`, with the stats of the same span.
     public static func history(_ h: LongHistories, metric: HistoryMetric, window: TimeInterval, now: Date, steps: Int = 48) -> History {
         let series = metric.series(of: h)
@@ -179,6 +292,58 @@ public enum AgentReport {
         var out = [table([head] + rows, alignRight: [2, 3, 4])]
         if r.totalApps > r.apps.count { out.append("\(r.totalApps - r.apps.count) more apps. Sorted by \(r.sortedBy); CPU is a share of the whole Mac.") }
         else { out.append("Sorted by \(r.sortedBy); CPU is a share of the whole Mac.") }
+        return out.joined(separator: "\n")
+    }
+
+    public static func text(_ r: Budget) -> String {
+        var out = ["Recommended parallelism: \(r.recommendedParallelism)  (pressure: \(r.memoryPressure), thermal: \(r.thermalState))"]
+        if let u = r.ramUsedBytes, let t = r.ramTotalBytes {
+            let swap = r.swapUsedBytes.map { ", swap \(Format.bytes($0, base: .binary))" } ?? ""
+            out.append(row("Memory", "\(Format.bytes(u, base: .binary)) of \(Format.bytes(t, base: .binary))\(swap)"))
+        }
+        if let c = r.cpuPercent, let cores = r.cores { out.append(row("CPU", "\(pct(c)) of \(cores) cores")) }
+        if let st = r.storageAvailableBytes { out.append(row("Storage", "\(Format.bytes(st, base: .decimal)) available")) }
+        if let b = r.batteryPercent, let onBat = r.onBattery {
+            out.append(row("Battery", "\(b)% (\(onBat ? "on battery" : "plugged in"))"))
+        }
+        return out.joined(separator: "\n")
+    }
+
+    public static func text(_ r: Ports) -> String {
+        guard !r.ports.isEmpty else { return "No listening TCP ports found for your user." }
+        let rows = r.ports.map { p in [":\(p.port)", p.address, p.processName, "\(p.pid)", p.cwd.map { ($0 as NSString).lastPathComponent } ?? "-"] }
+        return table([["PORT", "ADDR", "PROCESS", "PID", "DIR"]] + rows, alignRight: [3])
+    }
+
+    public static func text(_ r: Agents) -> String {
+        var out: [String] = []
+        if r.agents.isEmpty {
+            out.append("No active coding agents or local AI runtimes detected.")
+        } else {
+            let rows = r.agents.map { a -> [String] in
+                let ctx = [a.host.map { "via \($0)" }, a.repo].compactMap { $0 }.joined(separator: " · ")
+                let ports = a.ports.isEmpty ? "-" : a.ports.prefix(3).map { ":\($0)" }.joined(separator: " ")
+                return [a.name, a.kind, ctx.isEmpty ? "-" : ctx, Format.bytes(a.memoryBytes, base: .binary), "\(a.processCount)", ports]
+            }
+            out.append(table([["AGENT", "KIND", "CONTEXT", "MEMORY", "PROCS", "PORTS"]] + rows, alignRight: [3, 4]))
+        }
+        if !r.leftovers.isEmpty {
+            let lrows = r.leftovers.map { l in
+                [l.name, l.confidence, l.formerOwner ?? "-", Format.bytes(l.memoryBytes, base: .binary), "\(l.processCount)"]
+            }
+            out.append("\nLeftover background processes:")
+            out.append(table([["PROCESS", "CONFIDENCE", "FORMER OWNER", "MEMORY", "PROCS"]] + lrows, alignRight: [3, 4]))
+        }
+        return out.joined(separator: "\n")
+    }
+
+    public static func text(_ r: Clutter) -> String {
+        guard !r.items.isEmpty else { return "No rebuildable caches or stale worktrees found (stale threshold: \(r.staleDays)d)." }
+        let rows = r.items.prefix(20).map { i in
+            [i.name, i.category.rawValue, i.safety.rawValue, Format.bytes(i.estimatedBytes, base: .decimal), i.detail]
+        }
+        var out = [table([["ITEM", "CATEGORY", "SAFETY", "UP TO", "DETAIL"]] + rows, alignRight: [3])]
+        out.append("Up to \(Format.bytes(r.safeBytes, base: .decimal)) safe to rebuild out of \(Format.bytes(r.totalBytes, base: .decimal)) total (read-only audit).")
         return out.joined(separator: "\n")
     }
 

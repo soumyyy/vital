@@ -60,6 +60,19 @@ private func row(_ pid: Int32, _ name: String, _ path: String, resp: Int32? = ni
     let g = Grouping.group([row(322, "loginwindow", "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow")],
                            systemCPUCores: nil, memoryUsedBytes: nil, selfPid: 999)
     #expect(g[0].isProtected)
+    #expect(g[0].isSystemManaged)
+
+    // System daemons (mediaanalysisd, ControlCenter) are system-managed, while Finder and Safari stay user-actionable.
+    let mixed = Grouping.group([
+        row(401, "mediaanalysisd", "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd"),
+        row(402, "ControlCenter", "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"),
+        row(403, "Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"),
+        row(404, "Safari", "/System/Applications/Safari.app/Contents/MacOS/Safari"),
+    ], systemCPUCores: nil, memoryUsedBytes: nil, selfPid: 999)
+    #expect(mixed.first { $0.name == "mediaanalysisd" }?.isSystemManaged == true)
+    #expect(mixed.first { $0.name == "ControlCenter" }?.isSystemManaged == true)
+    #expect(mixed.first { $0.name == "Finder" }?.isSystemManaged == false)
+    #expect(mixed.first { $0.name == "Safari" }?.isSystemManaged == false)
 }
 
 @Test func cpuAndPowerDeltaMath() {

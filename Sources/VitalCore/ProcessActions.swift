@@ -90,6 +90,25 @@ public final class ProcessActions {
         return await wait(for: live, timeout: timeout, escalated: true)
     }
 
+    /// Stops a non-app process tree (root + descendants). Sends SIGTERM (plus SIGCONT if stopped so
+    /// processes with a SIGTERM handler actually wake up and exit), or SIGKILL when `force` is true.
+    public func quitTree(_ rows: [ProcessRow], force: Bool = false, timeout: TimeInterval = 5) async -> ActionOutcome {
+        guard !refuses(rows) else { return .protected }
+        let live = rows.filter { control.isAlive($0.key) }
+        if live.isEmpty { return .gone }
+        let sig = force ? SIGKILL : SIGTERM
+        var denied = 0
+        for r in live {
+            if control.signal(r.pid, sig) == EPERM {
+                denied += 1
+            } else if !force && (r.lineage?.isStopped == true) {
+                _ = control.signal(r.pid, SIGCONT)
+            }
+        }
+        if denied == live.count { return .denied }
+        return await wait(for: live, timeout: timeout, escalated: force)
+    }
+
     private func wait(for rows: [ProcessRow], timeout: TimeInterval, escalated: Bool) async -> ActionOutcome {
         let deadline = Date().addingTimeInterval(timeout)
         while true {

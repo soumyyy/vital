@@ -51,10 +51,117 @@ struct HoverRow: ViewModifier {
     }
 }
 
+/// Elevated surface for floating banners (ConfirmBar, ToastBar) that sit over scrolling content.
+struct FloatingSurface: ViewModifier {
+    var radius: CGFloat = 14
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if reduceTransparency {
+            content
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(shape.fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.15)))
+        } else if #available(macOS 26, *) {
+            content
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .glassEffect(.regular, in: shape)
+        } else {
+            content
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.regularMaterial, in: shape)
+                .overlay(shape.strokeBorder(Color.white.opacity(0.18)))
+        }
+    }
+}
+
+/// Soft vertical fade inside scroll content margins so cards glide cleanly under chrome with zero hard cuts.
+struct ScrollFade: ViewModifier {
+    let top: CGFloat
+    let bottom: CGFloat
+    func body(content: Content) -> some View {
+        content.mask {
+            VStack(spacing: 0) {
+                if top > 0 {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: top)
+                }
+                Color.black
+                if bottom > 0 {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black.opacity(0.55), location: 0.45),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(height: min(bottom, 56))
+                    if bottom > 56 {
+                        Color.clear.frame(height: bottom - 56)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ThumbMetrics: Equatable {
+    var y: CGFloat = 0
+    var height: CGFloat = 0
+}
+
+@available(macOS 15, *)
+struct SlimIndicator: ViewModifier {
+    let top: CGFloat
+    let bottom: CGFloat
+    @State private var m = ThumbMetrics()
+    @State private var active = false
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: ThumbMetrics.self) { g in
+                let total = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom
+                let view = g.containerSize.height
+                let track = view - top - bottom
+                guard total > view + 6, track > 40 else { return ThumbMetrics() }
+                let h = max(28, track * view / total)
+                let off = g.contentOffset.y + g.contentInsets.top
+                let p = min(max(off / (total - view), 0), 1)
+                return ThumbMetrics(y: top + p * (track - h), height: h)
+            } action: { _, new in
+                m = new
+            }
+            .onScrollPhaseChange { _, phase in
+                let idle = phase == .idle
+                withAnimation(.easeOut(duration: idle ? 0.35 : 0.1).delay(idle ? 0.45 : 0)) {
+                    active = !idle
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.32))
+                    .frame(width: 3, height: m.height)
+                    .offset(x: -5, y: m.y)
+                    .opacity(m.height > 0 && active ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
 extension View {
     func hoverRow() -> some View { modifier(HoverRow()) }
     func panelBackground() -> some View { modifier(PanelBackground()) }
     func card(radius: CGFloat = 14) -> some View { modifier(CardStyle(radius: radius)) }
+    func floatingSurface(radius: CGFloat = 14) -> some View { modifier(FloatingSurface(radius: radius)) }
+    @ViewBuilder func slimIndicator(top: CGFloat, bottom: CGFloat, enabled: Bool = true) -> some View {
+        if enabled, #available(macOS 15, *) {
+            self.modifier(SlimIndicator(top: top, bottom: bottom))
+        } else {
+            self
+        }
+    }
 }
 
 enum Palette {

@@ -45,9 +45,9 @@ public enum Health {
         if s.date == .distantPast {
             return Headline(level: .good, title: "Checking your Mac…", detail: nil, focus: nil, culpritID: nil, hungIDs: [])
         }
-        let apps = s.groups.filter { !$0.isAggregate }
+        let apps = s.groups.filter { !$0.isAggregate && !$0.isSystemManaged }
         func top(_ metric: RankMetric) -> AppGroup? { Ranking.sorted(apps, by: metric).first }
-        func quittable(_ g: AppGroup?) -> String? { g.flatMap { $0.isProtected ? nil : $0.id } }
+        func quittable(_ g: AppGroup?) -> String? { g.flatMap { ($0.isProtected || $0.isSystemManaged) ? nil : $0.id } }
         func make(_ level: HealthLevel, _ title: String, _ detail: String?, _ focus: VitalKind?, culprit: AppGroup? = nil) -> Headline {
             Headline(level: level, title: title, detail: detail, focus: focus, culpritID: quittable(culprit), hungIDs: [])
         }
@@ -105,9 +105,9 @@ public enum Health {
     /// What is wrong with one vital, for the line shown at the top of that vital's own view. Nil when it is fine.
     public static func status(_ kind: VitalKind, _ s: Snapshot) -> Headline? {
         guard s.date != .distantPast else { return nil }
-        let apps = s.groups.filter { !$0.isAggregate }
+        let apps = s.groups.filter { !$0.isAggregate && !$0.isSystemManaged }
         func top(_ metric: RankMetric) -> AppGroup? { Ranking.sorted(apps, by: metric).first }
-        func quittable(_ g: AppGroup?) -> String? { g.flatMap { $0.isProtected ? nil : $0.id } }
+        func quittable(_ g: AppGroup?) -> String? { g.flatMap { ($0.isProtected || $0.isSystemManaged) ? nil : $0.id } }
         func make(_ level: HealthLevel, _ title: String, _ detail: String?, culprit: AppGroup? = nil) -> Headline {
             Headline(level: level, title: title, detail: detail, focus: kind, culpritID: quittable(culprit), hungIDs: [])
         }
@@ -124,6 +124,17 @@ public enum Health {
             let thrashing = isThrashing(pageInBytesPerSec: s.pageInBytesPerSec, swapUsedBytes: s.memory?.swapUsedBytes ?? 0)
             guard pressure != .normal || thrashing else { return nil }
             let app = top(.memory)
+            let confirmed = s.leftovers.filter { $0.confidence == .confirmed && !$0.isProtected }
+            let confirmedBytes = confirmed.reduce(UInt64(0)) { $0 + $1.footprintBytes }
+            let confirmedProcessCount = confirmed.reduce(0) { $0 + $1.members.count }
+            let topBytes = app?.footprintBytes ?? 0
+            // Only replace the top-app headline when confirmed leftovers are both >=100 MB and meaningful vs the top app.
+            if !confirmed.isEmpty && confirmedBytes >= 100_000_000 && confirmedBytes * 4 >= topBytes {
+                let countText = confirmedProcessCount == 1 ? "1 leftover process is" : "\(confirmedProcessCount) leftover processes are"
+                return make(pressure == .critical ? .critical : .warning,
+                            pressure == .critical ? "Memory is full" : "Memory is getting full",
+                            "\(countText) using \(Format.bytes(confirmedBytes, base: .binary)).")
+            }
             if pressure == .critical {
                 return make(.critical, "Memory is full", app.map { "Quitting \($0.name) would free the most." }
                             ?? "The Mac is using the disk as memory, which is slow.", culprit: app)

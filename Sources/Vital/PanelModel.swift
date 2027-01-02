@@ -377,7 +377,7 @@ final class PanelModel: ObservableObject {
         }
     }
 
-    private func show(toast text: String) {
+    func show(toast text: String) {
         toast = text
         toastTask?.cancel()
         toastTask = Task { [weak self] in

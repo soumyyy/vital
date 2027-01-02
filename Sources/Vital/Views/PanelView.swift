@@ -224,9 +224,27 @@ struct FloatingPill: View {
 
             Menu {
                 if loginStatus == .requiresApproval {
-                    Button("Allow Launch at Login in Settings…") { SMAppService.openSystemSettingsLoginItems() }
+                    Button("Allow Launch at Login in Settings…") {
+                        SMAppService.openSystemSettingsLoginItems()
+                        model.show(toast: "Approve Vital in System Settings → Login Items.")
+                    }
                 } else {
                     Toggle("Launch at login", isOn: Binding(get: { loginStatus == .enabled }, set: setLaunchAtLogin))
+                }
+                Menu("Add Agent Skill") {
+                    Section("What agents can do with Vital") {
+                        Label("Check RAM, swap & parallelism budget", systemImage: "gauge.with.dots.needle.33percent").disabled(true)
+                        Label("Find processes on listening ports", systemImage: "network").disabled(true)
+                        Label("Audit rebuildable caches & worktrees", systemImage: "internaldrive").disabled(true)
+                        Label("Read 24h CPU, memory & heat history", systemImage: "clock.arrow.circlepath").disabled(true)
+                    }
+                    Divider()
+                    Button("Install for Claude Code & Codex") { installAgentSkill() }
+                    Button("Copy SKILL.md") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(AgentSkill.markdown, forType: .string)
+                        model.show(toast: "Copied SKILL.md to clipboard.")
+                    }
                 }
                 Divider()
                 Button("About Vital") { AboutPanel.show() }
@@ -241,6 +259,10 @@ struct FloatingPill: View {
         .foregroundStyle(Color.primary.opacity(0.8))
         .padding(.horizontal, 16).padding(.vertical, 7)
         .modifier(PillBackground(reduceTransparency: reduceTransparency))
+        .onAppear { loginStatus = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            loginStatus = SMAppService.mainApp.status
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             loginStatus = SMAppService.mainApp.status
         }
@@ -248,11 +270,24 @@ struct FloatingPill: View {
             Button("OK", role: .cancel) { loginError = nil }
         } message: { Text(loginError ?? "") }
     }
+
+    private func installAgentSkill() {
+        let results = AgentSkill.install(force: true)
+        let installed = results.filter { $0.status == "installed" }
+        if !installed.isEmpty {
+            let names = installed.map { $0.path.contains(".codex") ? "Codex" : "Claude Code" }.joined(separator: " & ")
+            model.show(toast: "Installed Vital skill for \(names).")
+        } else {
+            model.show(toast: "Could not write SKILL.md. Try Copy SKILL.md instead.")
+        }
+    }
+
     private func setLaunchAtLogin(_ on: Bool) {
         let service = SMAppService.mainApp
         loginStatus = service.status
         if on && loginStatus == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
+            model.show(toast: "Approve Vital in System Settings → Login Items.")
             return
         }
         guard on != (loginStatus == .enabled) else { return }
@@ -266,8 +301,13 @@ struct FloatingPill: View {
         loginStatus = service.status
         if on && loginStatus == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
-        } else if loginStatus != (on ? .enabled : .notRegistered) {
-            loginError = failure?.localizedDescription ?? "Check Vital in System Settings → General → Login Items."
+            model.show(toast: "Approve Vital in System Settings → Login Items.")
+        } else if loginStatus == (on ? .enabled : .notRegistered) {
+            model.show(toast: on ? "Vital will launch at login." : "Launch at login turned off.")
+        } else {
+            let msg = failure?.localizedDescription ?? "Check Vital in System Settings → General → Login Items."
+            model.show(toast: msg)
+            loginError = msg
         }
     }
 }

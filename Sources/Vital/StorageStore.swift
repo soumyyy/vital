@@ -66,9 +66,35 @@ final class StorageStore: ObservableObject {
         rescanClutter(busy: busy)
     }
 
+    @discardableResult
+    func refreshCapacity() -> UInt64? {
+        if let latest = StorageSampler.capacity() {
+            capacity = latest
+        }
+        return capacity?.availableBytes
+    }
+
+    /// Optimistically drops deleted/removed items from the current clutter report so the UI updates immediately.
+    func removeClutterItems(ids: Set<String>) {
+        guard !ids.isEmpty, let current = clutter else { return }
+        let updated = ClutterReport(
+            generatedAt: current.generatedAt,
+            staleDays: current.staleDays,
+            scannedRoots: current.scannedRoots,
+            items: current.items.filter { !ids.contains($0.id) }
+        )
+        clutter = updated
+        let cacheURL = Self.clutterCacheURL
+        if let data = try? JSONEncoder().encode(updated) {
+            try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: cacheURL, options: .atomic)
+        }
+    }
+
     func rescanClutter(busy: Bool) {
         clutterGeneration += 1
         let gen = clutterGeneration
+        let cacheURL = Self.clutterCacheURL
         scanningClutter = true
         let qos: QualityOfService = busy ? .background : .userInitiated
         let thread = Thread { [weak self] in
@@ -81,8 +107,8 @@ final class StorageStore: ObservableObject {
                 }
             })
             if let data = try? JSONEncoder().encode(report) {
-                try? FileManager.default.createDirectory(at: Self.clutterCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: Self.clutterCacheURL, options: .atomic)
+                try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: cacheURL, options: .atomic)
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

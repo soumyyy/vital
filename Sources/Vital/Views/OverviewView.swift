@@ -77,7 +77,7 @@ struct OverviewView: View {
     }
 
     private func storageCard(_ s: Snapshot) -> some View {
-        let st = s.storage
+        let st = model.storage.capacity ?? s.storage
         let level = st.map { Health.storage(usedFraction: $0.usedFraction) } ?? .good
         let reclaim = model.storage.clutter?.safeBytes ?? 0
         let captionText: String = {

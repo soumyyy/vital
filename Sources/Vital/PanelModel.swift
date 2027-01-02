@@ -259,25 +259,51 @@ final class PanelModel: ObservableObject {
     func cleanSingleClutterItem(_ item: ClutterItem, actionID: String? = nil) {
         if let actionID { busyIDs.insert(actionID) }
         Task.detached(priority: .userInitiated) { [weak self] in
+            let beforeAvail = StorageSampler.capacity()?.availableBytes
             let outcome: ClutterActionOutcome
             if item.category == .worktree && item.safety == .safe {
                 outcome = ClutterActions.removeWorktree(item)
+            } else if item.category == .projectBuild || item.category == .globalCache {
+                outcome = ClutterActions.deleteCache(item, allowUserOverride: true)
             } else {
                 outcome = ClutterActions.trashCache(item, allowUserOverride: true)
             }
+            let afterAvail = StorageSampler.capacity()?.availableBytes
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if let actionID { self.busyIDs.remove(actionID) }
+                let freedDelta: UInt64 = {
+                    guard let before = beforeAvail, let after = afterAvail, after > before else { return 0 }
+                    return after - before
+                }()
                 switch outcome {
+                case .deleted:
+                    self.storage.removeClutterItems(ids: [item.id])
+                    self.storage.refreshCapacity()
+                    if freedDelta >= 1_000_000 {
+                        self.show(toast: "Deleted \(item.name) · +\(Format.bytes(freedDelta, base: .decimal)) free.")
+                    } else {
+                        self.show(toast: "Deleted \(item.name) (blocks shared with active projects or macOS snapshots).")
+                    }
                 case .removedViaGit(let b):
-                    self.show(toast: "Removed \(item.name) via Git (up to \(Format.bytes(b, base: .decimal))).")
+                    self.storage.removeClutterItems(ids: [item.id])
+                    self.storage.refreshCapacity()
+                    if freedDelta >= 1_000_000 {
+                        self.show(toast: "Removed \(item.name) via Git · +\(Format.bytes(freedDelta, base: .decimal)) free.")
+                    } else {
+                        self.show(toast: "Removed \(item.name) via Git (up to \(Format.bytes(b, base: .decimal))).")
+                    }
                 case .trashed(let b):
+                    self.storage.removeClutterItems(ids: [item.id])
+                    self.storage.refreshCapacity()
                     self.show(toast: "Moved \(item.name) (up to \(Format.bytes(b, base: .decimal))) to Trash.")
                 case .inUse:
                     self.show(toast: "\(item.name) is currently in use and was skipped.")
                 case .unsafe(let r):
                     self.show(toast: "Skipped \(item.name): \(r)")
                 case .notFound:
+                    self.storage.removeClutterItems(ids: [item.id])
+                    self.storage.refreshCapacity()
                     self.show(toast: "\(item.name) was already removed.")
                 case .failed(let msg):
                     self.show(toast: "Could not remove \(item.name): \(msg)")
@@ -292,31 +318,65 @@ final class PanelModel: ObservableObject {
         guard !safe.isEmpty else { return }
         if let actionID { busyIDs.insert(actionID) }
         Task.detached(priority: .userInitiated) { [weak self] in
+            let beforeAvail = StorageSampler.capacity()?.availableBytes
+            var deletedCount = 0
             var trashedBytes: UInt64 = 0
-            var removedBytes: UInt64 = 0
+            var removedCount = 0
             var skipped = 0
+            var removedIDs = Set<String>()
             for item in safe {
-                let outcome = item.category == .worktree
-                    ? ClutterActions.removeWorktree(item)
-                    : ClutterActions.trashCache(item)
+                let outcome: ClutterActionOutcome
+                if item.category == .worktree {
+                    outcome = ClutterActions.removeWorktree(item)
+                } else if item.category == .projectBuild || item.category == .globalCache {
+                    outcome = ClutterActions.deleteCache(item)
+                } else {
+                    outcome = ClutterActions.trashCache(item)
+                }
                 switch outcome {
-                case .trashed(let b): trashedBytes += b
-                case .removedViaGit(let b): removedBytes += b
-                default: skipped += 1
+                case .deleted:
+                    deletedCount += 1
+                    removedIDs.insert(item.id)
+                case .trashed(let b):
+                    trashedBytes += b
+                    removedIDs.insert(item.id)
+                case .removedViaGit:
+                    removedCount += 1
+                    removedIDs.insert(item.id)
+                case .notFound:
+                    removedIDs.insert(item.id)
+                default:
+                    skipped += 1
                 }
             }
+            let afterAvail = StorageSampler.capacity()?.availableBytes
+            let finalDeleted = deletedCount
             let finalTrashed = trashedBytes
-            let finalRemoved = removedBytes
+            let finalRemoved = removedCount
             let finalSkipped = skipped
+            let finalIDs = removedIDs
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if let actionID { self.busyIDs.remove(actionID) }
+                if !finalIDs.isEmpty {
+                    self.storage.removeClutterItems(ids: finalIDs)
+                    self.storage.refreshCapacity()
+                }
+                let freedDelta: UInt64 = {
+                    guard let before = beforeAvail, let after = afterAvail, after > before else { return 0 }
+                    return after - before
+                }()
                 var parts: [String] = []
-                if finalRemoved > 0 {
-                    parts.append("Removed worktrees via Git (up to \(Format.bytes(finalRemoved, base: .decimal))).")
+                if finalDeleted > 0 || finalRemoved > 0 {
+                    let total = finalDeleted + finalRemoved
+                    if freedDelta >= 1_000_000 {
+                        parts.append("Cleared \(total) item\(total == 1 ? "" : "s") · +\(Format.bytes(freedDelta, base: .decimal)) free.")
+                    } else {
+                        parts.append("Cleared \(total) item\(total == 1 ? "" : "s") (blocks shared with active projects or macOS snapshots).")
+                    }
                 }
                 if finalTrashed > 0 {
-                    parts.append("Moved up to \(Format.bytes(finalTrashed, base: .decimal)) to Trash (empty Trash to reclaim space).")
+                    parts.append("Moved up to \(Format.bytes(finalTrashed, base: .decimal)) to Trash.")
                 }
                 if finalSkipped > 0 { parts.append("\(finalSkipped) skipped (in use or changed).") }
                 if !parts.isEmpty { self.show(toast: parts.joined(separator: " ")) }

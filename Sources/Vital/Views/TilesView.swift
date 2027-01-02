@@ -90,7 +90,7 @@ struct VitalTiles: View {
             return Reading(value: Format.percent(m.usedFraction), fraction: m.usedFraction, level: Health.memory(m.pressure),
                            spoken: "\(Format.percent(m.usedFraction)) in use")
         case .storage:
-            guard let st = s.storage else { return Reading(value: missing, level: .good, spoken: "unavailable") }
+            guard let st = model.storage.capacity ?? s.storage else { return Reading(value: missing, level: .good, spoken: "unavailable") }
             return Reading(value: Format.percent(st.usedFraction), fraction: st.usedFraction, level: Health.storage(usedFraction: st.usedFraction),
                            spoken: "\(Format.percent(st.usedFraction)) full")
         case .heat:

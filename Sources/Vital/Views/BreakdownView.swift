@@ -734,13 +734,13 @@ struct ClutterCategoryRow: View {
                             InlineActionButton(
                                 model: model,
                                 id: "clean:\(category.rawValue)",
-                                label: isWT ? "Remove \(safeItems.count) safe via Git" : "Move \(safeItems.count) safe to Trash",
-                                confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
-                                busyLabel: isWT ? "Removing…" : "Moving…",
-                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) safe item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
-                                detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
-                                destructive: isWT,
-                                translucent: isWT
+                                label: isWT ? "Remove \(safeItems.count) safe via Git" : "Delete \(safeItems.count) safe",
+                                confirmLabel: isWT ? "Confirm Remove" : "Confirm Delete",
+                                busyLabel: isWT ? "Removing…" : "Deleting…",
+                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Delete \(safeItems.count) safe cache\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal)))?",
+                                detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Permanently deletes rebuildable caches and frees space immediately.",
+                                destructive: true,
+                                translucent: true
                             ) { model.cleanClutterItems(safeItems, actionID: "clean:\(category.rawValue)") }
                         }
                         .padding(.top, 4)
@@ -813,23 +813,24 @@ struct ClutterItemRow: View {
 
                     if item.safety != .inUse {
                         let useGit = item.category == .worktree && item.safety == .safe
+                        let permanentDelete = item.category == .projectBuild || item.category == .globalCache
                         let actionID = "cleanOne:\(item.id)"
                         let detailText: String = {
                             if useGit { return "Removes clean, merged worktree via Git." }
+                            if permanentDelete { return "Permanently deletes cache and frees space immediately; rebuilds automatically." }
                             if item.category == .worktree { return "Moves worktree to Trash (recoverable) and prunes Git metadata." }
-                            if item.safety == .manual { return "Large model cache — moves to Trash; re-downloading may take time." }
-                            return "Moves to Trash (empty Trash to reclaim space); rebuilds automatically."
+                            return "Large model cache — moves to Trash; re-downloading may take time."
                         }()
                         InlineActionButton(
                             model: model,
                             id: actionID,
-                            label: useGit ? "Remove via Git" : "Move to Trash",
-                            confirmLabel: useGit ? "Confirm Remove" : "Confirm Trash",
-                            busyLabel: useGit ? "Removing…" : "Moving…",
-                            title: useGit ? "Remove \(item.name)?" : "Move \(item.name) to Trash?",
+                            label: useGit ? "Remove via Git" : (permanentDelete ? "Delete" : "Move to Trash"),
+                            confirmLabel: useGit ? "Confirm Remove" : (permanentDelete ? "Confirm Delete" : "Confirm Trash"),
+                            busyLabel: useGit ? "Removing…" : (permanentDelete ? "Deleting…" : "Moving…"),
+                            title: useGit ? "Remove \(item.name)?" : (permanentDelete ? "Delete \(item.name)?" : "Move \(item.name) to Trash?"),
                             detail: detailText,
-                            destructive: useGit || item.category == .worktree,
-                            translucent: useGit || item.category == .worktree
+                            destructive: useGit || permanentDelete || item.category == .worktree,
+                            translucent: useGit || permanentDelete || item.category == .worktree
                         ) { model.cleanSingleClutterItem(item, actionID: actionID) }
                     }
                 }

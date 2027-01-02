@@ -222,3 +222,33 @@ import Testing
     let r3 = ClutterAudit.scan(devRoots: [gitRepo.path], staleDays: 7, minBytes: 1_000, includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
     #expect(!r3.items.contains { $0.name.contains("Pods") })
 }
+
+@Test func deleteCacheGuardsAndPermanentRemoval() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("vital-delete-\(UUID().uuidString)")
+    let cacheDir = tmp.appendingPathComponent("gradle-cache")
+    try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    try Data(repeating: 7, count: 8_000).write(to: cacheDir.appendingPathComponent("jar.bin"))
+
+    // Refuses modelCache even with allowUserOverride
+    let modelItem = ClutterItem(id: "m", name: "Ollama models", path: cacheDir.path,
+                                category: .modelCache, safety: .manual, rebuildCost: .largeModelCache,
+                                estimatedBytes: 8_000, detail: "re-download")
+    if case .unsafe = ClutterActions.deleteCache(modelItem, activeCWDs: [], allowUserOverride: true) {
+        // expected
+    } else {
+        Issue.record("deleteCache must refuse .modelCache")
+    }
+
+    // Refuses live CWD even with allowUserOverride
+    let cacheItem = ClutterItem(id: "c", name: "Gradle caches", path: cacheDir.path,
+                                category: .globalCache, safety: .review, rebuildCost: .networkRedownload,
+                                estimatedBytes: 8_000, detail: "recent · 1d")
+    let canonical = URL(fileURLWithPath: cacheDir.path).resolvingSymlinksInPath().path
+    #expect(ClutterActions.deleteCache(cacheItem, activeCWDs: [canonical], allowUserOverride: true) == .inUse)
+
+    // Permanently deletes when user overrides and no live CWD
+    #expect(ClutterActions.deleteCache(cacheItem, activeCWDs: [], allowUserOverride: true) == .deleted(bytes: 8_000))
+    #expect(!fm.fileExists(atPath: cacheDir.path))
+}

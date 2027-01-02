@@ -102,16 +102,17 @@ public struct AppGroup: Identifiable, Sendable {
     public var diskWrittenTotal: UInt64 = 0
     public var diskBytesPerSec: Double { diskReadBytesPerSec + diskWriteBytesPerSec }
     public var isProtected: Bool
+    public var isSystemManaged: Bool = false  // macOS CoreServices/daemons folded into "macOS & System"
     public var isAggregate: Bool      // the "System and other users" remainder row
     public var maxGrowthBytesPerMinute: Double? {
         processes.compactMap(\.growth?.bytesPerMinute).max()
     }
     public init(id: String, name: String, bundlePath: String? = nil, processes: [ProcessRow] = [],
                 cpuCores: Double = 0, footprintBytes: UInt64 = 0, watts: Double? = nil, wakeupsPerSec: Double = 0,
-                isProtected: Bool = false, isAggregate: Bool = false) {
+                isProtected: Bool = false, isSystemManaged: Bool = false, isAggregate: Bool = false) {
         self.id = id; self.name = name; self.bundlePath = bundlePath; self.processes = processes
         self.cpuCores = cpuCores; self.footprintBytes = footprintBytes; self.watts = watts; self.wakeupsPerSec = wakeupsPerSec
-        self.isProtected = isProtected; self.isAggregate = isAggregate
+        self.isProtected = isProtected; self.isSystemManaged = isSystemManaged; self.isAggregate = isAggregate
     }
 }
 

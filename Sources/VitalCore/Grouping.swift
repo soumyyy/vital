@@ -57,6 +57,15 @@ public enum Grouping {
             g.diskWriteBytesPerSec = g.processes.reduce(0) { $0 + $1.diskWriteBytesPerSec }
             g.diskWrittenTotal = g.processes.reduce(0) { $0 + $1.diskWrittenTotal }
             g.isProtected = g.processes.contains { Protection.isProtected(pid: $0.pid, name: $0.name, selfPid: selfPid) }
+            if g.isProtected {
+                g.isSystemManaged = true
+            } else if let b = g.bundlePath {
+                g.isSystemManaged = Protection.isSystemManaged(name: g.name, path: b, bundlePath: b)
+            } else {
+                g.isSystemManaged = !g.processes.isEmpty && g.processes.allSatisfy {
+                    Protection.isSystemManaged(name: $0.name, path: $0.path, bundlePath: nil)
+                }
+            }
             g.processes.sort { $0.cpuCores > $1.cpuCores }
             return g
         }

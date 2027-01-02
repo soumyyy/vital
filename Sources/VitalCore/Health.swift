@@ -45,9 +45,9 @@ public enum Health {
         if s.date == .distantPast {
             return Headline(level: .good, title: "Checking your Mac…", detail: nil, focus: nil, culpritID: nil, hungIDs: [])
         }
-        let apps = s.groups.filter { !$0.isAggregate }
+        let apps = s.groups.filter { !$0.isAggregate && !$0.isSystemManaged }
         func top(_ metric: RankMetric) -> AppGroup? { Ranking.sorted(apps, by: metric).first }
-        func quittable(_ g: AppGroup?) -> String? { g.flatMap { $0.isProtected ? nil : $0.id } }
+        func quittable(_ g: AppGroup?) -> String? { g.flatMap { ($0.isProtected || $0.isSystemManaged) ? nil : $0.id } }
         func make(_ level: HealthLevel, _ title: String, _ detail: String?, _ focus: VitalKind?, culprit: AppGroup? = nil) -> Headline {
             Headline(level: level, title: title, detail: detail, focus: focus, culpritID: quittable(culprit), hungIDs: [])
         }
@@ -105,9 +105,9 @@ public enum Health {
     /// What is wrong with one vital, for the line shown at the top of that vital's own view. Nil when it is fine.
     public static func status(_ kind: VitalKind, _ s: Snapshot) -> Headline? {
         guard s.date != .distantPast else { return nil }
-        let apps = s.groups.filter { !$0.isAggregate }
+        let apps = s.groups.filter { !$0.isAggregate && !$0.isSystemManaged }
         func top(_ metric: RankMetric) -> AppGroup? { Ranking.sorted(apps, by: metric).first }
-        func quittable(_ g: AppGroup?) -> String? { g.flatMap { $0.isProtected ? nil : $0.id } }
+        func quittable(_ g: AppGroup?) -> String? { g.flatMap { ($0.isProtected || $0.isSystemManaged) ? nil : $0.id } }
         func make(_ level: HealthLevel, _ title: String, _ detail: String?, culprit: AppGroup? = nil) -> Headline {
             Headline(level: level, title: title, detail: detail, focus: kind, culpritID: quittable(culprit), hungIDs: [])
         }

@@ -42,7 +42,8 @@ struct BreakdownView: View {
             let leftoverKeys: Set<ProcessKey> = model.tab == .memory ? Set(model.leftovers.flatMap { $0.members.map(\.key) }) : []
             let all = (model.tab == .heat ? model.ranked.filter { ($0.watts ?? 0) >= 0.05 } : model.ranked)
                 .filter { g in g.isAggregate || leftoverKeys.isEmpty || !g.processes.allSatisfy { leftoverKeys.contains($0.key) } }
-            let apps = all.filter { !$0.isAggregate }
+            let apps = all.filter { !$0.isAggregate && !$0.isSystemManaged }
+            let systemManaged = all.filter { !$0.isAggregate && $0.isSystemManaged }
             let groups = Array(apps.prefix(model.showAll ? Self.longCount : Self.shortCount))
             let system = model.tab == .heat ? nil : all.first { $0.isAggregate }
             VStack(alignment: .leading, spacing: 6) {
@@ -51,7 +52,7 @@ struct BreakdownView: View {
                         LeftoversRow(model: model, trees: model.leftovers)
                         Divider().opacity(0.35).padding(.vertical, 3)
                     }
-                    if groups.isEmpty {
+                    if groups.isEmpty && systemManaged.isEmpty {
                         Text("No app is drawing noticeable power.").font(Typo.small).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                     }
@@ -66,8 +67,8 @@ struct BreakdownView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.leading, 30).padding(.vertical, 6)
                     }
-                    if let system, (model.tab == .memory ? system.footprintBytes > 0 : system.cpuCores >= 0.005) {
-                        GroupRow(model: model, group: system)
+                    if !systemManaged.isEmpty || (system != nil && (model.tab == .memory ? system!.footprintBytes > 0 : system!.cpuCores >= 0.005)) {
+                        SystemManagedRow(model: model, managed: systemManaged, aggregate: system)
                     }
                 }
                 .card()
@@ -450,6 +451,109 @@ struct LeftoversRow: View {
                 .font(Typo.small).foregroundStyle(.secondary)
                 .padding(.leading, 30).padding(.bottom, 8)
             }
+        }
+    }
+}
+
+/// Expandable "macOS & System" row folding un-actionable Apple CoreServices & background daemons
+/// (loginwindow, ControlCenter, Spotlight, mediaanalysisd, etc.) alongside the root/system remainder.
+struct SystemManagedRow: View {
+    @ObservedObject var model: PanelModel
+    let managed: [AppGroup]
+    let aggregate: AppGroup?
+
+    private var rowID: String { "system:\(model.tab.rawValue)" }
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+    private var expandable: Bool { !managed.isEmpty }
+    private var coreCount: Int { model.snapshot.cpu?.perCore.count ?? 1 }
+
+    private var totalCPU: Double {
+        managed.reduce(0) { $0 + $1.cpuCores } + (aggregate?.cpuCores ?? 0)
+    }
+    private var totalBytes: UInt64 {
+        managed.reduce(0) { $0 + $1.footprintBytes } + (aggregate?.footprintBytes ?? 0)
+    }
+    private var totalWatts: Double {
+        managed.compactMap(\.watts).reduce(0, +)
+    }
+
+    private var formattedTotal: String {
+        let approx = (aggregate != nil && ((model.tab == .memory && aggregate!.footprintBytes > 0) || (model.tab == .cpu && aggregate!.cpuCores >= 0.005))) ? "≈ " : ""
+        switch model.tab {
+        case .cpu: return approx + Format.cpuShare(cores: totalCPU, coreCount: coreCount)
+        case .memory: return approx + Format.bytes(totalBytes, base: .binary)
+        case .heat: return String(format: "%.1f W", totalWatts)
+        case .storage, .agents: return ""
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                guard expandable else { return }
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape.2")
+                        .font(.system(size: 13)).frame(width: 20, height: 20)
+                        .foregroundStyle(Color.primary.opacity(0.55))
+                    HStack(spacing: 5) {
+                        Text("macOS & System").font(Typo.mediumBold).foregroundStyle(.secondary).lineLimit(1)
+                        if managed.count > 1 {
+                            Text("×\(managed.count)").font(Typo.small).foregroundStyle(.tertiary).monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text(formattedTotal).font(Typo.medium).monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint).rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .opacity(expandable ? 1 : 0)
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(managed.prefix(6)) { g in
+                        HStack(spacing: 6) {
+                            Text(g.name).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(valueText(g)).monospacedDigit()
+                        }
+                    }
+                    if managed.count > 6 {
+                        Text("+ \(managed.count - 6) more").foregroundStyle(.tertiary)
+                    }
+                    if let agg = aggregate, (model.tab == .memory ? agg.footprintBytes > 0 : agg.cpuCores >= 0.005) {
+                        HStack(spacing: 6) {
+                            Text("Other system").lineLimit(1).foregroundStyle(.tertiary)
+                            Spacer(minLength: 4)
+                            Text(model.tab == .memory
+                                 ? "≈ \(Format.bytes(agg.footprintBytes, base: .binary))"
+                                 : "≈ \(Format.cpuShare(cores: agg.cpuCores, coreCount: coreCount))")
+                            .monospacedDigit().foregroundStyle(.tertiary)
+                        }
+                    }
+                    Label("Managed by macOS", systemImage: "lock.fill")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .padding(.top, 2)
+                }
+                .font(Typo.small).foregroundStyle(.secondary)
+                .padding(.leading, 30).padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func valueText(_ g: AppGroup) -> String {
+        switch model.tab {
+        case .cpu: return Format.cpuShare(cores: g.cpuCores, coreCount: coreCount)
+        case .memory: return Format.bytes(g.footprintBytes, base: .binary)
+        case .heat: return g.watts.map { String(format: "%.1f W", $0) } ?? "n/a"
+        case .storage, .agents: return ""
         }
     }
 }

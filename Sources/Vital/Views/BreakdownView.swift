@@ -721,31 +721,12 @@ struct ClutterCategoryRow: View {
             .hoverRow()
 
             if isOpen {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(items) { item in
-                        HStack(spacing: 6) {
-                            Text(item.name).lineLimit(1).layoutPriority(1)
-                                .foregroundStyle(item.safety == .inUse ? .tertiary : .primary)
-                            if item.safety == .inUse {
-                                Label("in use", systemImage: "lock.fill")
-                                    .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
-                            } else {
-                                Text(item.detail)
-                                    .font(.system(size: 10)).foregroundStyle(item.safety == .manual ? Palette.orange : .secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            Text(Format.bytes(item.estimatedBytes, base: .decimal)).monospacedDigit()
-                            Button {
-                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
-                            } label: {
-                                Image(systemName: "magnifyingglass")
-                            }
-                            .buttonStyle(.plain).help("Reveal in Finder")
-                        }
+                        ClutterItemRow(model: model, item: item)
                     }
                     let safeItems = items.filter { $0.safety == .safe }
-                    if !safeItems.isEmpty && category != .modelCache {
+                    if safeItems.count > 1 && category != .modelCache {
                         let safeBytes = safeItems.reduce(UInt64(0)) { $0 + $1.estimatedBytes }
                         let isWT = category == .worktree
                         HStack {
@@ -753,20 +734,20 @@ struct ClutterCategoryRow: View {
                             InlineActionButton(
                                 model: model,
                                 id: "clean:\(category.rawValue)",
-                                label: isWT ? "Remove \(safeItems.count) via Git" : "Move \(safeItems.count) to Trash",
+                                label: isWT ? "Remove \(safeItems.count) safe via Git" : "Move \(safeItems.count) safe to Trash",
                                 confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
                                 busyLabel: isWT ? "Removing…" : "Moving…",
-                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
+                                title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) safe item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
                                 detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
                                 destructive: isWT,
                                 translucent: isWT
                             ) { model.cleanClutterItems(safeItems, actionID: "clean:\(category.rawValue)") }
                         }
-                        .padding(.top, 3)
+                        .padding(.top, 4)
                     }
                 }
                 .font(Typo.small).foregroundStyle(.secondary)
-                .padding(.leading, 12).padding(.bottom, 6)
+                .padding(.leading, 10).padding(.bottom, 6)
             }
         }
     }
@@ -775,6 +756,86 @@ struct ClutterCategoryRow: View {
         if category == .modelCache { return "re-download" }
         if safeCount > 0 { return "\(safeCount) safe" }
         return "\(items.count) \(items.count == 1 ? "item" : "items")"
+    }
+}
+
+/// Clean two-line clutter row (zero wrapping on sizes) that expands on click to reveal Finder + Trash/Remove actions.
+struct ClutterItemRow: View {
+    @ObservedObject var model: PanelModel
+    let item: ClutterItem
+
+    private var rowID: String { "clutterItem:\(item.id)" }
+    private var isOpen: Bool { model.expanded.contains(rowID) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                model.cancelConfirm()
+                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+            } label: {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(item.safety == .inUse ? .tertiary : .primary)
+                        if item.safety == .inUse {
+                            Label("in use", systemImage: "lock.fill")
+                                .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
+                        } else {
+                            Text(item.detail)
+                                .font(.system(size: 10))
+                                .foregroundStyle(item.safety == .manual ? Palette.orange : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Text(Format.bytes(item.estimatedBytes, base: .decimal))
+                        .monospacedDigit().fixedSize()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(Palette.faint)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .hoverRow()
+
+            if isOpen {
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button("Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                    }
+                    .buttonStyle(PillButton())
+                    .help("Reveal in Finder")
+
+                    if item.safety != .inUse {
+                        let useGit = item.category == .worktree && item.safety == .safe
+                        let actionID = "cleanOne:\(item.id)"
+                        let detailText: String = {
+                            if useGit { return "Removes clean, merged worktree via Git." }
+                            if item.category == .worktree { return "Moves worktree to Trash (recoverable) and prunes Git metadata." }
+                            if item.safety == .manual { return "Large model cache — moves to Trash; re-downloading may take time." }
+                            return "Moves to Trash (empty Trash to reclaim space); rebuilds automatically."
+                        }()
+                        InlineActionButton(
+                            model: model,
+                            id: actionID,
+                            label: useGit ? "Remove via Git" : "Move to Trash",
+                            confirmLabel: useGit ? "Confirm Remove" : "Confirm Trash",
+                            busyLabel: useGit ? "Removing…" : "Moving…",
+                            title: useGit ? "Remove \(item.name)?" : "Move \(item.name) to Trash?",
+                            detail: detailText,
+                            destructive: useGit || item.category == .worktree,
+                            translucent: useGit || item.category == .worktree
+                        ) { model.cleanSingleClutterItem(item, actionID: actionID) }
+                    }
+                }
+                .padding(.top, 2).padding(.bottom, 5)
+            }
+        }
     }
 }
 

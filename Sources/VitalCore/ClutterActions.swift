@@ -12,15 +12,19 @@ public enum ClutterActionOutcome: Equatable, Sendable {
 /// Guarded, reversible filesystem cleanup for verified-safe caches (Move to Trash)
 /// and clean, merged Git worktrees (`git worktree remove`, never `--force`).
 public enum ClutterActions {
-    /// Moves a verified-safe cache/build directory to macOS Trash. Never permanently deletes.
-    /// Re-verifies active CWD, owning tools, and staleness immediately before trashing.
+    /// Moves a cache/build/model directory to macOS Trash. Never permanently deletes.
+    /// When `allowUserOverride` is false (bulk safe clean), enforces `.safe`, staleness, and owning-tool checks.
+    /// When `allowUserOverride` is true (user explicitly chose one specific item), still blocks symlinks and live CWD locks.
     public static func trashCache(_ item: ClutterItem, staleDays: Int? = nil, activeCWDs: Set<String>? = nil,
-                                  runningToolNames: Set<String>? = nil, now: Date = Date()) -> ClutterActionOutcome {
-        guard item.category == .projectBuild || item.category == .globalCache else {
-            return .unsafe(reason: "Only project build and global dev caches can be moved to Trash.")
-        }
-        guard item.safety == .safe else {
-            return .unsafe(reason: "Item is not marked safe (\(item.safety.rawValue)).")
+                                  runningToolNames: Set<String>? = nil, allowUserOverride: Bool = false,
+                                  now: Date = Date()) -> ClutterActionOutcome {
+        if !allowUserOverride {
+            guard item.category == .projectBuild || item.category == .globalCache else {
+                return .unsafe(reason: "Only project build and global dev caches can be moved to Trash.")
+            }
+            guard item.safety == .safe else {
+                return .unsafe(reason: "Item is not marked safe (\(item.safety.rawValue)).")
+            }
         }
         let fm = FileManager.default
         guard fm.fileExists(atPath: item.path) else { return .notFound }
@@ -34,18 +38,24 @@ public enum ClutterActions {
         if ProcessCWD.isPathActive(lockPath, activeCWDs: liveCWDs) {
             return .inUse
         }
-        if item.category == .globalCache, let tools = ClutterAudit.owningToolsByCacheName[item.name] {
-            let liveTools = runningToolNames ?? ClutterAudit.currentRunningProcessNames()
-            if tools.contains(where: { liveTools.contains($0) }) { return .inUse }
-        }
-        let requiredStale = staleDays ?? VitalConfig.load().staleDays ?? 7
-        let (_, newest) = ClutterAudit.allocatedBytesAndNewestMtime(at: item.path)
-        guard let newest, Int(now.timeIntervalSince(newest) / 86_400) >= requiredStale else {
-            return .inUse
+        if !allowUserOverride {
+            if item.category == .globalCache, let tools = ClutterAudit.owningToolsByCacheName[item.name] {
+                let liveTools = runningToolNames ?? ClutterAudit.currentRunningProcessNames()
+                if tools.contains(where: { liveTools.contains($0) }) { return .inUse }
+            }
+            let requiredStale = staleDays ?? VitalConfig.load().staleDays ?? 7
+            let (_, newest) = ClutterAudit.allocatedBytesAndNewestMtime(at: item.path)
+            guard let newest, Int(now.timeIntervalSince(newest) / 86_400) >= requiredStale else {
+                return .inUse
+            }
         }
         do {
             var trashedURL: NSURL?
             try fm.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: &trashedURL)
+            // If this was a linked worktree moved to Trash by explicit user override, prune its dead git metadata.
+            if item.category == .worktree, let repoRoot = item.repoRoot, ClutterAudit.hasGitTools() {
+                _ = ClutterAudit.runGit(["worktree", "prune"], in: repoRoot)
+            }
             return .trashed(bytes: item.estimatedBytes)
         } catch {
             return .failed(error.localizedDescription)

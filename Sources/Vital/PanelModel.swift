@@ -256,6 +256,37 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    func cleanSingleClutterItem(_ item: ClutterItem, actionID: String? = nil) {
+        if let actionID { busyIDs.insert(actionID) }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome: ClutterActionOutcome
+            if item.category == .worktree && item.safety == .safe {
+                outcome = ClutterActions.removeWorktree(item)
+            } else {
+                outcome = ClutterActions.trashCache(item, allowUserOverride: true)
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let actionID { self.busyIDs.remove(actionID) }
+                switch outcome {
+                case .removedViaGit(let b):
+                    self.show(toast: "Removed \(item.name) via Git (up to \(Format.bytes(b, base: .decimal))).")
+                case .trashed(let b):
+                    self.show(toast: "Moved \(item.name) (up to \(Format.bytes(b, base: .decimal))) to Trash.")
+                case .inUse:
+                    self.show(toast: "\(item.name) is currently in use and was skipped.")
+                case .unsafe(let r):
+                    self.show(toast: "Skipped \(item.name): \(r)")
+                case .notFound:
+                    self.show(toast: "\(item.name) was already removed.")
+                case .failed(let msg):
+                    self.show(toast: "Could not remove \(item.name): \(msg)")
+                }
+                self.storage.rescanClutter(busy: self.snapshot.band != .calm)
+            }
+        }
+    }
+
     func cleanClutterItems(_ items: [ClutterItem], actionID: String? = nil) {
         let safe = items.filter { $0.safety == .safe }
         guard !safe.isEmpty else { return }

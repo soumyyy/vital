@@ -214,8 +214,10 @@ import Testing
     #expect(ClutterAudit.isGradleJavaArgv(["java", "-cp", "gradle-launcher-8.5.jar", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"]))
     #expect(!ClutterAudit.isGradleJavaArgv(["java", "-jar", "my-spring-app.jar"]))
 
-    // 6. OllamaClient respects loopback OLLAMA_HOST and rejects off-machine hosts.
+    // 6. OllamaClient and LMStudioClient respect loopback hosts and reject off-machine hosts.
     #expect(OllamaClient.resolvedBaseURL(envHost: "127.0.0.1:22434").absoluteString == "http://127.0.0.1:22434")
     #expect(OllamaClient.resolvedBaseURL(envHost: ":22434").absoluteString == "http://127.0.0.1:22434")
     #expect(OllamaClient.resolvedBaseURL(envHost: "http://evil.example:11434").absoluteString == "http://127.0.0.1:11434")
+    #expect(LMStudioClient.resolvedBaseURL(envHost: "localhost:5555").absoluteString == "http://localhost:5555")
+    #expect(LMStudioClient.resolvedBaseURL(envHost: "http://remote.host:1234").absoluteString == "http://127.0.0.1:1234")
 }

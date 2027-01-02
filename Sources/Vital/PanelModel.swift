@@ -71,7 +71,7 @@ final class PanelModel: ObservableObject {
     @Published var busyIDs: Set<String> = []
     /// Action IDs whose graceful Stop/Quit timed out (.stillRunning), unlocking an inline Force Quit fallback.
     @Published var stubbornIDs: Set<String> = []
-    @Published var ollamaModels: [OllamaModel] = []
+    @Published var loadedLocalModels: [String: [OllamaModel]] = [:]
     @Published var toast: String?
     /// Chosen once per panel open so the top tiles never jump mid-session.
     @Published private(set) var showAgentsTab = false
@@ -267,27 +267,42 @@ final class PanelModel: ObservableObject {
         }
     }
 
-    func refreshOllamaModels() {
+    func refreshLocalModels(for runtimeName: String) {
         Task { [weak self] in
-            let models = await OllamaClient.loadedModels()
-            await MainActor.run { [weak self] in self?.ollamaModels = models }
+            let models: [OllamaModel]
+            switch runtimeName {
+            case "Ollama": models = await OllamaClient.loadedModels()
+            case "LM Studio": models = await LMStudioClient.loadedModels()
+            default: models = []
+            }
+            await MainActor.run { [weak self] in self?.loadedLocalModels[runtimeName] = models }
         }
     }
 
-    func unloadOllamaModel(_ m: OllamaModel, actionID: String) {
+    func unloadLocalModel(_ m: OllamaModel, runtimeName: String, actionID: String) {
         busyIDs.insert(actionID)
         Task { [weak self] in
-            let ok = await OllamaClient.unload(modelName: m.name)
-            let updated = await OllamaClient.loadedModels()
+            let ok: Bool
+            let updated: [OllamaModel]
+            switch runtimeName {
+            case "Ollama":
+                ok = await OllamaClient.unload(modelName: m.name)
+                updated = await OllamaClient.loadedModels()
+            case "LM Studio":
+                ok = await LMStudioClient.unload(modelName: m.name)
+                updated = await LMStudioClient.loadedModels()
+            default:
+                ok = false; updated = []
+            }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.busyIDs.remove(actionID)
-                self.ollamaModels = updated
+                self.loadedLocalModels[runtimeName] = updated
                 if ok {
                     let sz = m.sizeVRAMBytes > 0 ? " (~\(Format.bytes(m.sizeVRAMBytes, base: .binary)))" : ""
-                    self.show(toast: "Unloaded \(m.name) from Ollama\(sz).")
+                    self.show(toast: "Unloaded \(m.name) from \(runtimeName)\(sz).")
                 } else {
-                    self.show(toast: "Could not unload \(m.name) from Ollama.")
+                    self.show(toast: "Could not unload \(m.name) from \(runtimeName).")
                 }
             }
         }

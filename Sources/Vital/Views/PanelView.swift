@@ -36,7 +36,7 @@ struct PanelView: View {
                         OverviewView(model: model)
                     } else {
                         if let status = model.status { StatusLine(model: model, status: status) }
-                        if model.tab == .heat { FanCard(model: model) }
+                        if model.tab == .heat && !model.snapshot.thermal.fans.isEmpty { FanCard(model: model) }
                         BreakdownView(model: model)
                         DetailsSection(model: model)
                     }

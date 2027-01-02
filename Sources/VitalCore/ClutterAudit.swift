@@ -199,7 +199,8 @@ public enum ClutterAudit {
         includeGlobalCaches: Bool = true,
         activeCWDs: Set<String>? = nil,
         runningToolNames: Set<String>? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        progress: ((ClutterReport) -> Void)? = nil
     ) -> ClutterReport {
         let cfg = VitalConfig.load(home: home)
         let effectiveStale = staleDays ?? cfg.staleDays ?? 7
@@ -210,20 +211,81 @@ public enum ClutterAudit {
 
         var items: [ClutterItem] = []
 
-        if includeGlobalCaches {
-            items.append(contentsOf: scanGlobalCaches(home: home, excluded: excluded, activeCWDs: liveCWDs,
-                                                      runningTools: liveTools, staleDays: effectiveStale,
-                                                      minBytes: minBytes, now: now))
+        func emit() {
+            guard let progress else { return }
+            let sorted = items.sorted { $0.estimatedBytes > $1.estimatedBytes }
+            progress(ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: sorted))
         }
 
+        // Phase 1 (fastest): Global dev/AI caches measured in parallel across 4 workers -> instant first results!
+        if includeGlobalCaches {
+            items.append(contentsOf: scanGlobalCachesParallel(home: home, excluded: excluded, activeCWDs: liveCWDs,
+                                                              runningTools: liveTools, staleDays: effectiveStale,
+                                                              minBytes: minBytes, now: now))
+            emit()
+        }
+
+        // Phase 2: Per-repo project build artifacts -> stream as soon as dev roots finish.
         let (projectItems, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
                                                     staleDays: effectiveStale, minBytes: minBytes, now: now)
         items.append(contentsOf: projectItems)
-        items.append(contentsOf: scanWorktrees(repoRoots: gitRepos, allowedRoots: roots, excluded: excluded, activeCWDs: liveCWDs,
-                                               staleDays: effectiveStale, minBytes: minBytes, now: now))
+        if !projectItems.isEmpty { emit() }
+
+        // Phase 3: Linked git worktrees.
+        let wtItems = scanWorktrees(repoRoots: gitRepos, allowedRoots: roots, excluded: excluded, activeCWDs: liveCWDs,
+                                    staleDays: effectiveStale, minBytes: minBytes, now: now)
+        items.append(contentsOf: wtItems)
 
         items.sort { $0.estimatedBytes > $1.estimatedBytes }
-        return ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: items)
+        let finalReport = ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: items)
+        progress?(finalReport)
+        return finalReport
+    }
+
+    static func scanGlobalCachesParallel(home: String, excluded: Set<String>, activeCWDs: Set<String>,
+                                         runningTools: Set<String>, staleDays: Int,
+                                         minBytes: UInt64, now: Date) -> [ClutterItem] {
+        let fm = FileManager.default
+        var targets: [(rule: ClutterRegistry.GlobalRule, path: String)] = []
+        for rule in ClutterRegistry.globalRules {
+            for rel in rule.relativePaths {
+                let path = home + "/" + rel
+                if !excluded.contains(path), fm.fileExists(atPath: path) {
+                    targets.append((rule, path))
+                }
+            }
+        }
+        guard !targets.isEmpty else { return [] }
+        let lock = NSLock()
+        var out: [ClutterItem] = []
+        DispatchQueue.concurrentPerform(iterations: targets.count) { idx in
+            let (rule, path) = targets[idx]
+            let (bytes, newest) = allocatedBytesAndNewestMtime(at: path)
+            guard bytes >= minBytes else { return }
+            let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
+            let toolActive = (owningToolsByCacheName[rule.name] ?? []).contains { runningTools.contains($0) }
+            let active = toolActive || ProcessCWD.isPathActive(path, activeCWDs: activeCWDs)
+            let safety: ClutterSafety
+            let detail: String
+            if rule.defaultSafety == .manual {
+                safety = .manual; detail = "re-download · manual"
+            } else if active {
+                safety = .inUse; detail = "in use"
+            } else if rule.defaultSafety == .review {
+                safety = .review; detail = "review · \(age)d"
+            } else if age >= staleDays {
+                safety = .safe; detail = (rule.rebuildCost == .localRebuild ? "local rebuild" : "re-downloadable") + " · \(age)d"
+            } else {
+                safety = .review; detail = "recent · \(age)d"
+            }
+            let item = ClutterItem(
+                id: "global:\(path)", name: rule.name, path: path,
+                category: rule.category, safety: safety, rebuildCost: rule.rebuildCost,
+                estimatedBytes: bytes, ageDays: age, detail: detail
+            )
+            lock.lock(); out.append(item); lock.unlock()
+        }
+        return out
     }
 
     static func currentRunningProcessNames() -> Set<String> {

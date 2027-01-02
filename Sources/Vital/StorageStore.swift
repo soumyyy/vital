@@ -20,6 +20,19 @@ final class StorageStore: ObservableObject {
     private var cancelFlag: AtomicFlag?
     private let names = StorageSampler.defaultDefinitions().map(\.name)
     private static let consentKey = "vital.storage.consented"
+    private static var clutterCacheURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Vital/clutter-cache.json")
+    }
+
+    init() {
+        // Load last clutter audit immediately so Storage shows Reclaimable GB in 0ms on launch.
+        if let data = try? Data(contentsOf: Self.clutterCacheURL),
+           let cached = try? JSONDecoder().decode(ClutterReport.self, from: data) {
+            self.clutter = cached
+        }
+    }
     /// Personal folders the user chose to scan. macOS asks for permission only when one of these is scanned.
     @Published private(set) var consented: Set<String> = Set(UserDefaults.standard.stringArray(forKey: StorageStore.consentKey) ?? [])
 
@@ -57,9 +70,20 @@ final class StorageStore: ObservableObject {
         clutterGeneration += 1
         let gen = clutterGeneration
         scanningClutter = true
-        let qos: QualityOfService = busy ? .background : .utility
+        let qos: QualityOfService = busy ? .background : .userInitiated
         let thread = Thread { [weak self] in
-            let report = ClutterAudit.scan()
+            let report = ClutterAudit.scan(progress: { partial in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.clutterGeneration == gen else { return }
+                        self.clutter = partial
+                    }
+                }
+            })
+            if let data = try? JSONEncoder().encode(report) {
+                try? FileManager.default.createDirectory(at: Self.clutterCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: Self.clutterCacheURL, options: .atomic)
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.clutterGeneration == gen else { return }

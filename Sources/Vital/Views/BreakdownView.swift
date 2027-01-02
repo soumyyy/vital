@@ -588,9 +588,19 @@ struct StorageBreakdownView: View {
             }
             if let report = store.clutter, !report.items.isEmpty {
                 SectionLabel(title: "Reclaimable") {
-                    Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
+                    HStack(spacing: 5) {
+                        if store.scanningClutter { ProgressView().controlSize(.mini) }
+                        Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
+                    }
                 }
                 ReclaimableCard(model: model, report: report)
+            } else if store.scanningClutter {
+                SectionLabel(title: "Reclaimable") {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("Checking caches…")
+                    }
+                }
             }
             SectionLabel(title: "Folders on this Mac") { ScanProgress(store: store) }
             if let b = store.breakdown {

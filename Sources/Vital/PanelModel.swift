@@ -62,6 +62,7 @@ final class PanelModel: ObservableObject {
     @Published var expanded: Set<String> = []
     @Published var showDetails = false
     @Published var showAll = false
+    @Published var showSkillSheet = false
     @Published var overview = true          // the page the panel opens on
     @Published var histories: Histories
     @Published var pending: PendingAction?
@@ -452,10 +453,11 @@ final class PanelModel: ObservableObject {
         c.onConfirm()
     }
 
-    /// Returns true if Escape cancelled an active confirmation (so the panel stays open).
+    /// Returns true if Escape cancelled an active confirmation or closed an inline sheet (so the panel stays open).
     func cancelActiveConfirmation() -> Bool {
         if inlineConfirm != nil { cancelConfirm(); return true }
         if pending != nil { cancelPending(); return true }
+        if showSkillSheet { showSkillSheet = false; return true }
         return false
     }
 

@@ -127,19 +127,45 @@ public enum AgentSkill {
         }
     }
 
-    /// Installs `SKILL.md` into detected coding-agent skill directories (Claude Code, Codex, Gemini CLI, OpenCode, Cursor).
-    /// Never overwrites an existing skill file unless `force` is true.
-    public static func install(home: String = NSHomeDirectory(), force: Bool = false) -> [InstallResult] {
-        let fm = FileManager.default
-        let targets: [(name: String, root: String, skillDir: String)] = [
+    public struct AgentTargetStatus: Identifiable, Equatable, Sendable {
+        public var name: String
+        public var path: String
+        public var installed: Bool
+        public var id: String { path }
+        public init(name: String, path: String, installed: Bool) {
+            self.name = name; self.path = path; self.installed = installed
+        }
+    }
+
+    private static func candidateTargets(home: String) -> [(name: String, root: String, skillDir: String)] {
+        [
             ("Claude Code", home + "/.claude", home + "/.claude/skills/vital"),
             ("Codex", home + "/.codex", home + "/.codex/skills/vital"),
             ("Gemini CLI", home + "/.gemini", home + "/.gemini/skills/vital"),
             ("OpenCode", home + "/.config/opencode", home + "/.config/opencode/skills/vital"),
             ("Cursor", home + "/.cursor", home + "/.cursor/skills/vital"),
         ]
-        let detected = targets.filter { fm.fileExists(atPath: $0.root) }
-        let selected = detected.isEmpty ? [targets[0]] : detected
+    }
+
+    /// Lists coding-agent homes detected on this Mac and whether Vital's `SKILL.md` is already installed there.
+    public static func detectedTargets(home: String = NSHomeDirectory()) -> [AgentTargetStatus] {
+        let fm = FileManager.default
+        let all = candidateTargets(home: home)
+        let detected = all.filter { fm.fileExists(atPath: $0.root) }
+        let selected = detected.isEmpty ? [all[0]] : detected
+        return selected.map { t in
+            let file = t.skillDir + "/SKILL.md"
+            return AgentTargetStatus(name: t.name, path: file, installed: fm.fileExists(atPath: file))
+        }
+    }
+
+    /// Installs `SKILL.md` into detected coding-agent skill directories (Claude Code, Codex, Gemini CLI, OpenCode, Cursor).
+    /// Never overwrites an existing skill file unless `force` is true.
+    public static func install(home: String = NSHomeDirectory(), force: Bool = false) -> [InstallResult] {
+        let fm = FileManager.default
+        let all = candidateTargets(home: home)
+        let detected = all.filter { fm.fileExists(atPath: $0.root) }
+        let selected = detected.isEmpty ? [all[0]] : detected
         var results: [InstallResult] = []
         for t in selected {
             let fileURL = URL(fileURLWithPath: t.skillDir).appendingPathComponent("SKILL.md")

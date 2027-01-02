@@ -8,11 +8,11 @@ struct PanelView: View {
     @State private var headerHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
 
-    private var hasHeader: Bool { !model.overview || !model.unresponsiveGroups.isEmpty }
+    private var hasHeader: Bool { !model.showSkillSheet && (!model.overview || !model.unresponsiveGroups.isEmpty) }
     private var topInset: CGFloat { hasHeader ? 12 : 16 }
     private var bottomInset: CGFloat { max(46, footerHeight + 24) }
     private var panelHeight: CGFloat {
-        if !model.overview { return min(model.minHeight, model.maxHeight) }
+        if !model.overview && !model.showSkillSheet { return min(model.minHeight, model.maxHeight) }
         let chrome = headerHeight + bottomInset + topInset + (hasHeader ? 16 : 0)
         return min(model.maxHeight, max(model.floorHeight, contentHeight + chrome))
     }
@@ -30,7 +30,9 @@ struct PanelView: View {
             }
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if model.overview {
+                    if model.showSkillSheet {
+                        AgentSkillSheet(model: model)
+                    } else if model.overview {
                         OverviewView(model: model)
                     } else {
                         if let status = model.status { StatusLine(model: model, status: status) }
@@ -214,8 +216,11 @@ struct FloatingPill: View {
             .help(model.tab == .storage ? "Refresh and rescan storage" : "Refresh now")
             .accessibilityLabel(model.tab == .storage ? "Refresh and rescan storage" : "Refresh now")
 
-            Button { model.toggleOverview() } label: {
-                Image(systemName: model.overview ? "square.grid.2x2.fill" : "square.grid.2x2").font(.system(size: 12, weight: .medium))
+            Button {
+                if model.showSkillSheet { model.showSkillSheet = false }
+                else { model.toggleOverview() }
+            } label: {
+                Image(systemName: (model.overview && !model.showSkillSheet) ? "square.grid.2x2.fill" : "square.grid.2x2").font(.system(size: 12, weight: .medium))
                     .frame(width: 20, height: 20).contentShape(Rectangle())
             }
             .buttonStyle(.plain).focusEffectDisabled()
@@ -231,21 +236,9 @@ struct FloatingPill: View {
                 } else {
                     Toggle("Launch at login", isOn: Binding(get: { loginStatus == .enabled }, set: setLaunchAtLogin))
                 }
-                Menu("Add Agent Skill") {
-                    Section("What agents can do with Vital") {
-                        Label("Check RAM, swap & parallelism budget", systemImage: "gauge.with.dots.needle.33percent").disabled(true)
-                        Label("Find processes on listening ports", systemImage: "network").disabled(true)
-                        Label("Audit rebuildable caches & worktrees", systemImage: "internaldrive").disabled(true)
-                        Label("Read 24h CPU, memory & heat history", systemImage: "clock.arrow.circlepath").disabled(true)
-                    }
-                    Divider()
-                    Button("Install for Detected Agents") { installAgentSkill() }
-                    Button("Install `vital` CLI (~/.local/bin)") { installVitalCLI() }
-                    Button("Copy SKILL.md") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(AgentSkill.markdown, forType: .string)
-                        model.show(toast: "Copied SKILL.md to clipboard.")
-                    }
+                Button("Add Agent Skill…") {
+                    model.cancelConfirm()
+                    model.showSkillSheet = true
                 }
                 Divider()
                 Button("About Vital") { AboutPanel.show() }
@@ -270,40 +263,6 @@ struct FloatingPill: View {
         .alert("Launch at login", isPresented: Binding(get: { loginError != nil }, set: { if !$0 { loginError = nil } })) {
             Button("OK", role: .cancel) { loginError = nil }
         } message: { Text(loginError ?? "") }
-    }
-
-    private func installAgentSkill() {
-        let results = AgentSkill.install(force: false)
-        let installed = results.filter { $0.status == "installed" }
-        let skipped = results.filter { $0.status == "skipped_exists" }
-        let cliNote: String = {
-            switch AgentSkill.checkCLIOnPath() {
-            case .ready: return ""
-            case .outdated(let p): return " Note: \(p) is outdated — click Install `vital` CLI."
-            case .missing: return " Note: click Install `vital` CLI so agents can run `vital`."
-            }
-        }()
-        if !installed.isEmpty {
-            let names = installed.map { $0.agentName.isEmpty ? $0.path : $0.agentName }.joined(separator: ", ")
-            model.show(toast: "Installed Vital skill for \(names).\(cliNote)")
-        } else if !skipped.isEmpty {
-            model.show(toast: "Vital skill already installed (run `vital skill install --force` to overwrite).\(cliNote)")
-        } else {
-            model.show(toast: "Could not write SKILL.md. Try Copy SKILL.md instead.")
-        }
-    }
-
-    private func installVitalCLI() {
-        switch AgentSkill.installCLISymlink() {
-        case .installed(let path, let onPath):
-            if onPath {
-                model.show(toast: "Installed `vital` CLI at \(path).")
-            } else {
-                model.show(toast: "Linked \(path). Add ~/.local/bin to PATH to run `vital` anywhere.")
-            }
-        case .failed(let msg):
-            model.show(toast: "Could not install `vital` CLI: \(msg)")
-        }
     }
 
     private func setLaunchAtLogin(_ on: Bool) {
@@ -346,6 +305,159 @@ struct PillBackground: ViewModifier {
             content.glassEffect(.regular, in: Capsule())
         } else {
             content.background(.thinMaterial, in: Capsule()).overlay(Capsule().strokeBorder(.white.opacity(0.2)))
+        }
+    }
+}
+
+/// Focused inline panel view for inspecting Vital's agent capabilities, linking the CLI, and installing `SKILL.md`
+/// without fragile nested hover menus.
+struct AgentSkillSheet: View {
+    @ObservedObject var model: PanelModel
+    @State private var targets: [AgentSkill.AgentTargetStatus] = []
+    @State private var cliStatus: AgentSkill.CLIStatus = .missing
+
+    private var allInstalled: Bool { !targets.isEmpty && targets.allSatisfy(\.installed) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Agent Skill").font(Typo.mediumBold)
+                    Text("Give coding agents live Mac awareness").font(Typo.small).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { model.showSkillSheet = false }
+                    .buttonStyle(PillButton())
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                capabilityRow("gauge.with.dots.needle.33percent", "Check RAM, swap & parallelism", "vital budget")
+                capabilityRow("lock.shield", "Gate parallel builds with lock slots", "vital run -- <cmd>")
+                capabilityRow("sparkles", "Inspect active agents & ports", "vital agents · ports")
+                capabilityRow("internaldrive", "Audit rebuildable caches & worktrees", "vital clutter")
+            }
+            .card()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(cliColor)
+                        .frame(width: 7, height: 7)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(cliTitle).font(Typo.mediumBold)
+                        Text(cliSubtitle).font(Typo.small).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                    if case .ready = cliStatus {} else {
+                        Button("Install CLI") { installCLI() }
+                            .buttonStyle(PillButton())
+                    }
+                }
+
+                Divider().opacity(0.25)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Detected agents").font(Typo.small).foregroundStyle(.secondary)
+                    ForEach(targets) { t in
+                        HStack(spacing: 6) {
+                            Image(systemName: t.installed ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.installed ? Palette.green : Palette.faint)
+                            Text(t.name).font(Typo.medium)
+                            Spacer()
+                            Text(t.installed ? "Installed" : "Ready")
+                                .font(Typo.small).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Button("Copy SKILL.md") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(AgentSkill.markdown, forType: .string)
+                        model.show(toast: "Copied SKILL.md to clipboard.")
+                    }
+                    .buttonStyle(PillButton())
+                    Spacer()
+                    Button(allInstalled ? "Update Skill" : "Install Skill") { installSkill() }
+                        .buttonStyle(PillButton(prominent: true))
+                }
+                .padding(.top, 2)
+            }
+            .card()
+        }
+        .onAppear { reload() }
+    }
+
+    private func capabilityRow(_ icon: String, _ title: String, _ cmd: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 18, height: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(Typo.small).foregroundStyle(.primary)
+                Text(cmd).font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var cliColor: Color {
+        switch cliStatus {
+        case .ready: return Palette.green
+        case .outdated, .missing: return Palette.orange
+        }
+    }
+
+    private var cliTitle: String {
+        switch cliStatus {
+        case .ready: return "CLI ready"
+        case .outdated: return "CLI outdated"
+        case .missing: return "CLI not linked"
+        }
+    }
+
+    private var cliSubtitle: String {
+        switch cliStatus {
+        case .ready(let p): return p
+        case .outdated(let p): return "\(p) needs update"
+        case .missing: return "Link ~/.local/bin/vital (no sudo)"
+        }
+    }
+
+    private func reload() {
+        targets = AgentSkill.detectedTargets()
+        cliStatus = AgentSkill.checkCLIOnPath()
+    }
+
+    private func installCLI() {
+        switch AgentSkill.installCLISymlink() {
+        case .installed(let path, let onPath):
+            reload()
+            if onPath {
+                model.show(toast: "Installed `vital` CLI at \(path).")
+            } else {
+                model.show(toast: "Linked \(path). Add ~/.local/bin to PATH to run `vital` anywhere.")
+            }
+        case .failed(let msg):
+            model.show(toast: msg)
+        }
+    }
+
+    private func installSkill() {
+        let force = allInstalled
+        let results = AgentSkill.install(force: force)
+        reload()
+        let installed = results.filter { $0.status == "installed" }
+        let failed = results.filter { $0.status == "failed" }
+        if !installed.isEmpty {
+            let names = installed.map { $0.agentName.isEmpty ? $0.path : $0.agentName }.joined(separator: ", ")
+            model.show(toast: "\(force ? "Updated" : "Installed") Vital skill for \(names).")
+        } else if !failed.isEmpty {
+            model.show(toast: "Could not write SKILL.md. Try Copy SKILL.md instead.")
+        } else {
+            model.show(toast: "Vital skill is already up to date.")
         }
     }
 }

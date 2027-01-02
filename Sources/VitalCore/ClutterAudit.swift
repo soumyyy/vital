@@ -557,7 +557,7 @@ public enum ClutterAudit {
                 }
                 items.append(ClutterItem(
                     id: "worktree:\(wt.path)",
-                    name: (wt.path as NSString).lastPathComponent,
+                    name: Self.worktreeDisplayName(repo: repo, wtPath: wt.path, branch: wt.branch),
                     path: wt.path,
                     category: .worktree,
                     safety: safety,
@@ -571,6 +571,25 @@ public enum ClutterAudit {
             }
         }
         return items
+    }
+
+    /// Formats a linked worktree as `<project> / <branch-or-folder>` so users always see which repo it belongs to.
+    public static func worktreeDisplayName(repo: String, wtPath: String, branch: String?) -> String {
+        let project = (repo as NSString).lastPathComponent
+        let leaf = (wtPath as NSString).lastPathComponent
+        let label: String
+        if let branch, !branch.isEmpty {
+            label = branch
+        } else if leaf.hasPrefix(project + "-") && leaf.count > project.count + 1 {
+            label = String(leaf.dropFirst(project.count + 1))
+        } else if leaf.hasPrefix(project + "_") && leaf.count > project.count + 1 {
+            label = String(leaf.dropFirst(project.count + 1))
+        } else {
+            label = leaf
+        }
+        guard !project.isEmpty else { return label }
+        if label.isEmpty || label == project { return project }
+        return "\(project) / \(label)"
     }
 
     public struct WorktreeEntry: Equatable, Sendable {

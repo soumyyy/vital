@@ -100,8 +100,8 @@ import Testing
         includeGlobalCaches: false,
         activeCWDs: []
     )
-    let cleanItem = report.items.first { $0.name == "wt-clean" }
-    let secretItem = report.items.first { $0.name == "wt-secret" }
+    let cleanItem = report.items.first { $0.name == "repo / feat-clean" }
+    let secretItem = report.items.first { $0.name == "repo / feat-secret" }
     #expect(cleanItem?.safety == .safe)
     #expect(secretItem?.safety == .review)
     #expect(secretItem?.detail.contains("ignored local files") == true)
@@ -291,4 +291,9 @@ import Testing
     ])
     let merged = existing.merging(partial: partial, replacingCategories: [.globalCache, .modelCache])
     #expect(merged.items.map(\.id) == ["g:2", "wt:1"])
+
+    // Worktree display name always includes the parent project name.
+    #expect(ClutterAudit.worktreeDisplayName(repo: "/Users/dev/vital", wtPath: "/Users/dev/.worktrees/main", branch: "main") == "vital / main")
+    #expect(ClutterAudit.worktreeDisplayName(repo: "/Users/dev/auto-albums", wtPath: "/Users/dev/.t3/auto-albums-b608c1f5", branch: "feat/gallery") == "auto-albums / feat/gallery")
+    #expect(ClutterAudit.worktreeDisplayName(repo: "/Users/dev/auto-albums", wtPath: "/Users/dev/.t3/auto-albums-b608c1f5", branch: nil) == "auto-albums / b608c1f5")
 }

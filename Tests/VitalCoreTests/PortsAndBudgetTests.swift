@@ -134,11 +134,22 @@ import Testing
     #expect(names == Set(["Cursor", "Gemini CLI", "OpenCode"]))
     #expect(installed.allSatisfy { $0.status == "installed" })
 
-    // 3. AgentSkill.installCLISymlink creates ~/.local/bin/vital cleanly.
-    let cliRes = AgentSkill.installCLISymlink(home: tmp.path, executablePath: "/bin/echo")
+    // 3. AgentSkill.installCLISymlink creates ~/.local/bin/vital cleanly, replaces Vital symlinks, and refuses unrelated files.
+    let cliRes = AgentSkill.installCLISymlink(home: tmp.path, executablePath: "/Applications/Vital.app/Contents/MacOS/Vital")
     if case .installed(let linkPath, _) = cliRes {
         #expect(linkPath == tmp.path + "/.local/bin/vital")
-        #expect(fm.fileExists(atPath: linkPath))
+        #expect(fm.fileExists(atPath: linkPath) || (try? fm.attributesOfItem(atPath: linkPath)) != nil)
+        // Re-installing over an existing Vital symlink succeeds.
+        if case .installed = AgentSkill.installCLISymlink(home: tmp.path, executablePath: "/Applications/Vital.app/Contents/MacOS/Vital") {} else {
+            Issue.record("Expected replacing existing Vital symlink to succeed")
+        }
+        // Replacing an unrelated regular file MUST fail and preserve the file.
+        try fm.removeItem(atPath: linkPath)
+        try Data("user-script".utf8).write(to: URL(fileURLWithPath: linkPath))
+        if case .failed = AgentSkill.installCLISymlink(home: tmp.path, executablePath: "/Applications/Vital.app/Contents/MacOS/Vital") {} else {
+            Issue.record("Expected installCLISymlink to refuse overwriting a regular file")
+        }
+        #expect((try? String(contentsOfFile: linkPath, encoding: .utf8)) == "user-script")
     } else {
         Issue.record("Expected CLI symlink installation to succeed")
     }
@@ -191,9 +202,19 @@ import Testing
     try Data(repeating: 1, count: 64_000).write(to: nm.appendingPathComponent("bundle.js"))
     let scan = ClutterAudit.scan(home: tmp.path, devRoots: [tmp.path], staleDays: 7, minBytes: 1_000,
                                  includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
-    #expect(scan.items.contains { $0.name == "web / node_modules" })
+    let wsNM = scan.items.first { $0.name == "web / node_modules" }
+    #expect(wsNM != nil)
+    #expect(wsNM?.safety == .review)
 
-    // 5. OllamaClient respects loopback OLLAMA_HOST and rejects off-machine hosts.
+    // 5. Package managers running under node/python3/java are still detected by hint/argv.
+    #expect(ClutterAudit.packageManagerTool(fromHint: "npm-cli") == "npm")
+    #expect(ClutterAudit.packageManagerTool(fromHint: "pnpm") == "pnpm")
+    #expect(ClutterAudit.packageManagerTool(fromHint: "pip") == "pip")
+    #expect(ClutterAudit.packageManagerTool(fromHint: "vite") == nil)
+    #expect(ClutterAudit.isGradleJavaArgv(["java", "-cp", "gradle-launcher-8.5.jar", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"]))
+    #expect(!ClutterAudit.isGradleJavaArgv(["java", "-jar", "my-spring-app.jar"]))
+
+    // 6. OllamaClient respects loopback OLLAMA_HOST and rejects off-machine hosts.
     #expect(OllamaClient.resolvedBaseURL(envHost: "127.0.0.1:22434").absoluteString == "http://127.0.0.1:22434")
     #expect(OllamaClient.resolvedBaseURL(envHost: ":22434").absoluteString == "http://127.0.0.1:22434")
     #expect(OllamaClient.resolvedBaseURL(envHost: "http://evil.example:11434").absoluteString == "http://127.0.0.1:11434")

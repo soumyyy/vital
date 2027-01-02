@@ -414,9 +414,40 @@ public enum ClutterAudit {
             var buf = [CChar](repeating: 0, count: 64)
             proc_name(pid, &buf, UInt32(buf.count))
             let n = String(cString: buf).lowercased()
-            if !n.isEmpty { out.insert(n) }
+            guard !n.isEmpty else { continue }
+            out.insert(n)
+            // Detect package managers running under generic runtimes (`node .../npm`, `python3 -m pip`, `java ... GradleDaemon`)
+            // without locking caches for unrelated `node`/`python3`/`java` processes.
+            if ProcessSampler.isScriptInterpreter(n) {
+                if let hint = ProcessSampler.scriptHint(for: pid)?.lowercased() {
+                    if let tool = Self.packageManagerTool(fromHint: hint) { out.insert(tool) }
+                }
+            } else if n == "java" {
+                if let argv = ProcessSampler.readArgvPrefix(for: pid, limit: 24) {
+                    if Self.isGradleJavaArgv(argv) { out.insert("gradle") }
+                }
+            }
         }
         return out
+    }
+
+    /// Maps an interpreter `scriptHint` to its owning package manager tool name when applicable.
+    public static func packageManagerTool(fromHint hint: String) -> String? {
+        let h = hint.lowercased()
+        let last = h.split(separator: "/").last.map(String.init) ?? h
+        if last == "npm" || last == "npm-cli" { return "npm" }
+        if last == "pnpm" || last == "pnpm-cli" { return "pnpm" }
+        if last == "yarn" || last == "yarn-cli" || last == "yarnpkg" { return "yarn" }
+        if last == "pip" || last == "pip3" { return "pip" }
+        if last == "pod" || last == "cocoapods" { return "pod" }
+        return nil
+    }
+
+    public static func isGradleJavaArgv(_ argv: [String]) -> Bool {
+        argv.contains { arg in
+            let l = arg.lowercased()
+            return l.contains("org.gradle.") || l.contains("gradle-launcher") || l.contains("gradle-wrapper")
+        }
     }
 
     /// Only actual package-manager / build-tool executables — never generic runtimes (`node`, `python3`, `java`, `ruby`)
@@ -475,10 +506,12 @@ public enum ClutterAudit {
             // Match verified project artifacts in this directory.
             for (dirName, rule) in ruleByDir where kidSet.contains(dirName) {
                 guard rule.requiredSiblings.contains(where: { kidSet.contains($0) }) else { continue }
+                var workspaceLockOnly = false
                 if rule.requiresLockfile {
                     let localLock = ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) })
                     let repoLock = currentRepo.map { hasLockfile(in: $0) } ?? false
                     if !localLock && !repoLock { continue }
+                    workspaceLockOnly = !localLock && repoLock
                 }
                 let artifactPath = dir + "/" + dirName
                 guard !isPathExcluded(artifactPath, excluded: excluded, home: home), seenArtifacts.insert(artifactPath).inserted else { continue }
@@ -506,6 +539,8 @@ public enum ClutterAudit {
                     safety = .inUse; detail = "in use"
                 } else if gitCheckFailed {
                     safety = .review; detail = "git check failed"
+                } else if workspaceLockOnly {
+                    safety = .review; detail = "workspace · \(age)d"
                 } else if age >= staleDays {
                     safety = .safe; detail = "\(age)d idle"
                 } else {

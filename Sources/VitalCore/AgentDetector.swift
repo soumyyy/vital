@@ -276,10 +276,11 @@ public enum AgentDetector {
             }
             if let b = bundleName {
                 if rule.exactBundles.contains(b) { return rule }
-                // Don't match an unlisted `.app` bundle (like Claude Desktop's `Claude.app`) via CLI `exactNames`.
-                continue
+                // Don't match an unlisted `.app` bundle (like Claude Desktop's `Claude.app`) via CLI `exactNames`,
+                // but still allow explicit `scriptHint` matches for embedded script CLIs.
+            } else if rule.exactNames.contains(name) {
+                return rule
             }
-            if rule.exactNames.contains(name) { return rule }
             if let h = hint, let hl = hintLast {
                 if rule.exactNames.contains(h) || rule.exactNames.contains(hl) { return rule }
                 // Handle `@anthropic-ai/claude-code` or `@openai/codex` style scoped packages

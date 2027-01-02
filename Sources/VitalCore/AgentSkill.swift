@@ -106,7 +106,16 @@ public enum AgentSkill {
         let linkPath = binDir + "/vital"
         do {
             try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: linkPath) || (try? fm.attributesOfItem(atPath: linkPath)) != nil {
+            if let attrs = try? fm.attributesOfItem(atPath: linkPath) {
+                let isSymlink = (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+                let dest = isSymlink ? (try? fm.destinationOfSymbolicLink(atPath: linkPath)) : nil
+                let isVitalLink = dest.map {
+                    let lower = $0.lowercased()
+                    return lower.hasSuffix("/vital") || lower.contains("/vital.app/")
+                } ?? false
+                guard isSymlink && isVitalLink else {
+                    return .failed("~/.local/bin/vital already exists and is not a Vital symlink.")
+                }
                 try fm.removeItem(atPath: linkPath)
             }
             try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: target)

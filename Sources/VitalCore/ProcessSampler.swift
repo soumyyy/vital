@@ -133,7 +133,13 @@ public final class ProcessSampler {
 
     /// Reads `KERN_PROCARGS2` once for an interpreter PID and returns ONLY a sanitized script or package name
     /// (e.g. `@google/gemini-cli`, `vitest`, `mlx_lm`, `comfyui`). Never returns raw arguments or secrets.
-    private static func scriptHint(for pid: pid_t) -> String? {
+    public static func scriptHint(for pid: pid_t) -> String? {
+        guard let argv = readArgvPrefix(for: pid, limit: 8) else { return nil }
+        return Self.extractScriptHint(fromArgv: argv)
+    }
+
+    /// Reads the first `limit` argv tokens via `KERN_PROCARGS2` for internal classification only (never stored or displayed).
+    static func readArgvPrefix(for pid: pid_t, limit: Int = 12) -> [String]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= 262_144 else { return nil }
@@ -148,8 +154,8 @@ public final class ProcessSampler {
         while idx < size && buf[idx] == 0 { idx += 1 }
 
         var argv: [String] = []
-        let limit = min(Int(argc), 8)
-        while idx < size && argv.count < limit {
+        let cap = min(Int(argc), limit)
+        while idx < size && argv.count < cap {
             let start = idx
             while idx < size && buf[idx] != 0 { idx += 1 }
             if let s = String(bytes: buf[start..<idx], encoding: .utf8) {
@@ -157,7 +163,7 @@ public final class ProcessSampler {
             }
             idx += 1
         }
-        return Self.extractScriptHint(fromArgv: argv)
+        return argv
     }
 
     /// Pure parser for `argv` (including `argv[0]`) that extracts only a safe package/module/script identifier.

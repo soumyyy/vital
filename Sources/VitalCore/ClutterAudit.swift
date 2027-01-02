@@ -451,8 +451,12 @@ public enum ClutterAudit {
         let fm = FileManager.default
         let ruleByDir = Dictionary(uniqueKeysWithValues: ClutterRegistry.projectRules.map { ($0.dirName, $0) })
 
+        func hasLockfile(in dir: String) -> Bool {
+            ClutterRegistry.jsLockfiles.contains { fm.fileExists(atPath: dir + "/" + $0) }
+        }
+
         func walkDir(_ dir: String, depth: Int, enclosingRepo: String?) {
-            guard depth <= 3, isCancelled?() != true, !isPathExcluded(dir, excluded: excluded, home: home) else { return }
+            guard depth <= 4, isCancelled?() != true, !isPathExcluded(dir, excluded: excluded, home: home) else { return }
             guard let kids = try? fm.contentsOfDirectory(atPath: dir) else { return }
             let kidSet = Set(kids)
 
@@ -471,7 +475,11 @@ public enum ClutterAudit {
             // Match verified project artifacts in this directory.
             for (dirName, rule) in ruleByDir where kidSet.contains(dirName) {
                 guard rule.requiredSiblings.contains(where: { kidSet.contains($0) }) else { continue }
-                if rule.requiresLockfile && !ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) }) { continue }
+                if rule.requiresLockfile {
+                    let localLock = ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) })
+                    let repoLock = currentRepo.map { hasLockfile(in: $0) } ?? false
+                    if !localLock && !repoLock { continue }
+                }
                 let artifactPath = dir + "/" + dirName
                 guard !isPathExcluded(artifactPath, excluded: excluded, home: home), seenArtifacts.insert(artifactPath).inserted else { continue }
 
@@ -511,7 +519,7 @@ public enum ClutterAudit {
                 ))
             }
 
-            guard depth < 3 else { return }
+            guard depth < 4 else { return }
             for kid in kids {
                 if kid.hasPrefix(".") || ruleByDir[kid] != nil { continue }
                 let sub = dir + "/" + kid

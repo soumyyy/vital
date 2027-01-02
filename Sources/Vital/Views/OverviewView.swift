@@ -94,15 +94,28 @@ struct OverviewView: View {
     }
 
     private func agentsCard(_ s: Snapshot) -> some View {
-        let count = s.agents.count
+        let sessions = s.agents.filter { $0.kind == .codingAgent }.count
+        let hosts = s.agents.filter { $0.kind == .agentHost }.count
+        let runtimes = s.agents.filter { $0.kind == .localAI }.count
         let left = s.leftovers.count
         let level: HealthLevel = left > 0 ? .warning : .good
         let totalAgentBytes = s.agents.reduce(UInt64(0)) { $0 + $1.footprintBytes }
         let leftBytes = s.leftovers.reduce(UInt64(0)) { $0 + $1.footprintBytes }
-        let captionText = left > 0
-            ? "\(left) leftover · \(Format.bytes(leftBytes, base: .binary))"
-            : "\(Format.bytes(totalAgentBytes, base: .binary)) in use"
-        return OverviewCard(title: "Agents", value: "\(count) active", level: level,
+        let headline: String = {
+            if sessions > 0 { return "\(sessions) session\(sessions == 1 ? "" : "s")" }
+            if runtimes > 0 { return "\(runtimes) runtime\(runtimes == 1 ? "" : "s")" }
+            if hosts > 0 { return "\(hosts) IDE\(hosts == 1 ? "" : "s")" }
+            return "\(s.agents.count) running"
+        }()
+        let captionText: String = {
+            if left > 0 { return "\(left) leftover · \(Format.bytes(leftBytes, base: .binary))" }
+            var parts: [String] = []
+            if sessions > 0 && hosts > 0 { parts.append("\(hosts) IDE\(hosts == 1 ? "" : "s")") }
+            if sessions > 0 && runtimes > 0 { parts.append("\(runtimes) AI") }
+            parts.append("\(Format.bytes(totalAgentBytes, base: .binary)) in use")
+            return parts.joined(separator: " · ")
+        }()
+        return OverviewCard(title: "Agents", value: headline, level: level,
                             caption: Text(captionText), captionSpoken: captionText, open: { model.select(.agents) }) {
             GeometryReader { g in
                 let total = max(1, Double(totalAgentBytes + leftBytes))

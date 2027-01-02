@@ -44,7 +44,8 @@ public enum AgentDetector {
     }
 
     public static let rules: [Rule] = [
-        .init(displayName: "Claude Code", kind: .codingAgent, exactNames: ["claude"], exactBundles: ["claude.app"]),
+        // Do NOT match `claude.app` (Claude Desktop for everyday users) as Claude Code.
+        .init(displayName: "Claude Code", kind: .codingAgent, exactNames: ["claude"], exactBundles: []),
         .init(displayName: "Codex", kind: .codingAgent, exactNames: ["codex"], exactBundles: ["codex.app"]),
         .init(displayName: "Antigravity", kind: .codingAgent, exactNames: ["antigravity", "agy", "antigravity-acp"], exactBundles: ["antigravity.app"]),
         .init(displayName: "OpenCode", kind: .codingAgent, exactNames: ["opencode"], exactBundles: ["opencode.app"]),
@@ -68,14 +69,20 @@ public enum AgentDetector {
         excluding excludedKeys: Set<ProcessKey> = [],
         sleepBlockers: [Int32: SleepBlock] = [:],
         includeLiveDetails: Bool = true,
+        currentUID: UInt32 = getuid(),
         selfPid: Int32 = getpid()
     ) -> [AgentTree] {
-        let filtered = excludedKeys.isEmpty ? rows : rows.filter { !excludedKeys.contains($0.key) }
-        let tree = ProcessTree(filtered)
+        // Enforce current-user ownership so multi-user Macs never list another user's processes with un-actionable Stop buttons.
+        let owned = rows.filter { row in
+            if excludedKeys.contains(row.key) { return false }
+            if let uid = row.lineage?.uid, uid != currentUID { return false }
+            return true
+        }
+        let tree = ProcessTree(owned)
 
         // Match candidate agent processes.
         var matchedByPid: [Int32: (row: ProcessRow, rule: Rule)] = [:]
-        for row in filtered {
+        for row in owned {
             if let rule = matchRule(for: row) {
                 matchedByPid[row.pid] = (row, rule)
             }
@@ -124,22 +131,23 @@ public enum AgentDetector {
             return nil
         }
 
-        // Pass 1: Extract CLI coding agents and local AI runtimes first (claiming their own subtrees before hosts).
-        // Pass 2: Extract host IDEs/orchestrators (T3 Code, Cursor, Windsurf) with their remaining unclaimed processes.
-        // Pass 3: Standalone MCP servers not already claimed by an agent.
+        // Deterministic root ordering (priority, then PID — never fluctuating footprintBytes) and pre-reserved root keys
+        // so one agent can never swallow a different nested matched agent when RAM usage changes.
         let priority: (AgentKind) -> Int = { k in
             switch k { case .codingAgent: return 0; case .localAI: return 1; case .agentHost: return 2; case .mcpServer: return 3 }
         }
         let ordered = matchedByPid.values.sorted { a, b in
             let pa = priority(a.rule.kind), pb = priority(b.rule.kind)
             if pa != pb { return pa < pb }
-            return a.row.footprintBytes > b.row.footprintBytes
+            return a.row.pid < b.row.pid
         }
+        let distinctRoots = ordered.filter { !hasSameToolAncestor($0) }
+        let reservedRootKeys = Set(distinctRoots.map(\.row.key))
 
-        for entry in ordered {
+        for entry in distinctRoots {
             if claimed.contains(entry.row.key) { continue }
-            if hasSameToolAncestor(entry) { continue }
-            let members = safeAgentSubtree(root: entry.row, tree: tree, claimed: claimed, selfPid: selfPid)
+            let otherRoots = reservedRootKeys.subtracting([entry.row.key])
+            let members = safeAgentSubtree(root: entry.row, tree: tree, claimed: claimed.union(otherRoots), selfPid: selfPid)
             guard !members.isEmpty else { continue }
             for m in members { claimed.insert(m.key) }
             let host = entry.rule.kind == .codingAgent ? findHostName(for: entry.row, ownName: entry.rule.displayName) : nil
@@ -171,7 +179,7 @@ public enum AgentDetector {
 
             var repoName: String?
             if includeLiveDetails, let cwd = ProcessCWD.cwd(of: item.root.pid), cwd != "/", cwd != NSHomeDirectory() {
-                repoName = (cwd as NSString).lastPathComponent
+                repoName = Self.resolveProjectName(forCWD: cwd)
             }
 
             let displayName: String = {
@@ -221,6 +229,24 @@ public enum AgentDetector {
         return out
     }
 
+    /// Walks up to 6 parent directories from `cwd` to find the enclosing Git repo root so agents running in
+    /// `my-app/apps/web/src` report `"my-app"` instead of `"src"`. Falls back to the CWD's leaf name.
+    public static func resolveProjectName(forCWD cwd: String, home: String = NSHomeDirectory()) -> String {
+        let fm = FileManager.default
+        let normHome = VitalConfig.normalizePath(home, home: home)
+        var current = VitalConfig.normalizePath(cwd, home: home)
+        for _ in 0..<6 {
+            if current.isEmpty || current == "/" || current == normHome { break }
+            if fm.fileExists(atPath: current + "/.git") {
+                return (current as NSString).lastPathComponent
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current { break }
+            current = parent
+        }
+        return (cwd as NSString).lastPathComponent
+    }
+
     public static func matchRule(for row: ProcessRow) -> Rule? {
         if row.path.hasPrefix("/System/") || row.path.hasPrefix("/usr/libexec/") { return nil }
         let name = row.name.lowercased()
@@ -248,8 +274,12 @@ public enum AgentDetector {
                 }
                 continue
             }
+            if let b = bundleName {
+                if rule.exactBundles.contains(b) { return rule }
+                // Don't match an unlisted `.app` bundle (like Claude Desktop's `Claude.app`) via CLI `exactNames`.
+                continue
+            }
             if rule.exactNames.contains(name) { return rule }
-            if let b = bundleName, rule.exactBundles.contains(b) { return rule }
             if let h = hint, let hl = hintLast {
                 if rule.exactNames.contains(h) || rule.exactNames.contains(hl) { return rule }
                 // Handle `@anthropic-ai/claude-code` or `@openai/codex` style scoped packages

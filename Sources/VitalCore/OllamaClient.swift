@@ -12,8 +12,29 @@ public struct OllamaModel: Identifiable, Codable, Equatable, Sendable {
 }
 
 /// Minimal loopback-only client for inspecting and unloading Ollama models from RAM without quitting Ollama.
+/// Respects `OLLAMA_HOST` when it points to a local loopback address (`127.0.0.1`, `localhost`, `::1`).
 public enum OllamaClient {
-    private static let baseURL = URL(string: "http://127.0.0.1:11434")!
+    public static func resolvedBaseURL(envHost: String? = ProcessInfo.processInfo.environment["OLLAMA_HOST"]) -> URL {
+        let fallback = URL(string: "http://127.0.0.1:11434")!
+        guard let raw = envHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return fallback
+        }
+        let normalized: String
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+            normalized = raw
+        } else if raw.hasPrefix(":") {
+            normalized = "http://127.0.0.1" + raw
+        } else {
+            normalized = "http://" + raw
+        }
+        guard let comps = URLComponents(string: normalized),
+              let host = comps.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1"].contains(host),
+              let url = comps.url else {
+            return fallback
+        }
+        return url
+    }
 
     private struct PSResponse: Decodable {
         struct Model: Decodable {
@@ -25,7 +46,7 @@ public enum OllamaClient {
     }
 
     public static func loadedModels() async -> [OllamaModel] {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/ps"))
+        var req = URLRequest(url: resolvedBaseURL().appendingPathComponent("api/ps"))
         req.timeoutInterval = 1.5
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -41,7 +62,7 @@ public enum OllamaClient {
 
     /// Tells Ollama to evict `modelName` from unified memory immediately (`keep_alive: 0`).
     public static func unload(modelName: String) async -> Bool {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/generate"))
+        var req = URLRequest(url: resolvedBaseURL().appendingPathComponent("api/generate"))
         req.httpMethod = "POST"
         req.timeoutInterval = 5.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

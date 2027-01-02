@@ -152,3 +152,49 @@ import Testing
     #expect(updated.excludePaths == ["~/keep"])
     #expect(updated.devRoots?.contains(VitalConfig.normalizePath(custom.path, home: tmp.path)) == true)
 }
+
+@Test func astraUniversalityFixesClaudeDesktopUIDMonorepoAndOllamaHost() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("vital-astra-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+
+    // 1. Everyday Claude Desktop (`Claude.app`) must NOT trigger Claude Code.
+    let claudeDesktop = ProcessRow(key: ProcessKey(pid: 10, start: 1), name: "Claude",
+                                   path: "/Applications/Claude.app/Contents/MacOS/Claude",
+                                   footprintBytes: 400_000_000, lineage: ProcessLineage(ppid: 1, pgid: 10, uid: 501))
+    #expect(AgentDetector.matchRule(for: claudeDesktop) == nil)
+
+    // 2. Multi-user UID filtering + deterministic nested-agent attribution regardless of RAM size.
+    let otherUser = ProcessRow(key: ProcessKey(pid: 20, start: 1), name: "claude", path: "/usr/local/bin/claude",
+                               footprintBytes: 300_000_000, lineage: ProcessLineage(ppid: 1, pgid: 20, uid: 502))
+    let parentAgent = ProcessRow(key: ProcessKey(pid: 30, start: 1), name: "claude", path: "/usr/local/bin/claude",
+                                 footprintBytes: 900_000_000, lineage: ProcessLineage(ppid: 1, pgid: 30, uid: 501))
+    let nestedAgent = ProcessRow(key: ProcessKey(pid: 31, start: 2), name: "codex", path: "/usr/local/bin/codex",
+                                 footprintBytes: 100_000_000, lineage: ProcessLineage(ppid: 30, pgid: 30, uid: 501))
+    let detected = AgentDetector.detect(rows: [otherUser, parentAgent, nestedAgent], includeLiveDetails: false, currentUID: 501, selfPid: 9999)
+    #expect(detected.count == 2)
+    #expect(Set(detected.map(\.name)) == Set(["Claude Code", "Codex"]))
+
+    // 3. resolveProjectName walks up to enclosing `.git` root instead of returning `"src"`.
+    let repo = tmp.appendingPathComponent("my-cool-app")
+    let nestedSrc = repo.appendingPathComponent("apps/web/src")
+    try fm.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: nestedSrc, withIntermediateDirectories: true)
+    #expect(AgentDetector.resolveProjectName(forCWD: nestedSrc.path, home: tmp.path) == "my-cool-app")
+
+    // 4. Monorepo workspace `apps/web/node_modules` with root `pnpm-lock.yaml` is detected (depth 4).
+    let webApp = repo.appendingPathComponent("apps/web")
+    let nm = webApp.appendingPathComponent("node_modules")
+    try fm.createDirectory(at: nm, withIntermediateDirectories: true)
+    try Data("lockfileVersion: 9".utf8).write(to: repo.appendingPathComponent("pnpm-lock.yaml"))
+    try Data("{}".utf8).write(to: webApp.appendingPathComponent("package.json"))
+    try Data(repeating: 1, count: 64_000).write(to: nm.appendingPathComponent("bundle.js"))
+    let scan = ClutterAudit.scan(home: tmp.path, devRoots: [tmp.path], staleDays: 7, minBytes: 1_000,
+                                 includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
+    #expect(scan.items.contains { $0.name == "web / node_modules" })
+
+    // 5. OllamaClient respects loopback OLLAMA_HOST and rejects off-machine hosts.
+    #expect(OllamaClient.resolvedBaseURL(envHost: "127.0.0.1:22434").absoluteString == "http://127.0.0.1:22434")
+    #expect(OllamaClient.resolvedBaseURL(envHost: ":22434").absoluteString == "http://127.0.0.1:22434")
+    #expect(OllamaClient.resolvedBaseURL(envHost: "http://evil.example:11434").absoluteString == "http://127.0.0.1:11434")
+}

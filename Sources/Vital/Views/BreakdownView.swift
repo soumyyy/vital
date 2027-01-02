@@ -287,11 +287,18 @@ struct AgentTreeRow: View {
         VStack(spacing: 0) {
             Button {
                 model.cancelConfirm()
-                if isOpen { model.expanded.remove(rowID) } else { model.expanded.insert(rowID) }
+                if isOpen {
+                    model.expanded.remove(rowID)
+                } else {
+                    model.expanded.insert(rowID)
+                    if tree.kind == .localAI && tree.name == "Ollama" {
+                        model.refreshOllamaModels()
+                    }
+                }
             } label: {
                 HStack(spacing: 10) {
                     if let rootPath = tree.members.first?.path, let bundle = Grouping.bundlePath(of: rootPath) {
-                        Image(nsImage: PanelModel.thumbnail(of: NSWorkspace.shared.icon(forFile: bundle)))
+                        Image(nsImage: model.icon(forBundle: bundle))
                             .resizable().frame(width: 20, height: 20)
                     } else {
                         Image(systemName: tree.kind == .localAI ? "cpu" : (tree.kind == .mcpServer ? "powerplug" : "sparkles"))
@@ -319,16 +326,37 @@ struct AgentTreeRow: View {
             .hoverRow()
 
             if isOpen {
+                let sortedMembers = tree.members.sorted { $0.footprintBytes > $1.footprintBytes }
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(tree.members.prefix(6)) { m in
+                    if tree.kind == .localAI && tree.name == "Ollama" && !model.ollamaModels.isEmpty {
+                        ForEach(model.ollamaModels) { om in
+                            let uid = "unloadOllama:\(om.name)"
+                            HStack(spacing: 6) {
+                                Image(systemName: "cube.fill").font(.system(size: 9)).foregroundStyle(Palette.blue)
+                                Text(om.name).lineLimit(1).foregroundStyle(.primary)
+                                Spacer(minLength: 4)
+                                if om.sizeVRAMBytes > 0 {
+                                    Text(Format.bytes(om.sizeVRAMBytes, base: .binary)).monospacedDigit()
+                                }
+                                Button(model.busyIDs.contains(uid) ? "Unloading…" : "Unload") {
+                                    model.unloadOllamaModel(om, actionID: uid)
+                                }
+                                .buttonStyle(PillButton())
+                                .disabled(model.busyIDs.contains(uid))
+                            }
+                        }
+                        Divider().opacity(0.3).padding(.vertical, 2)
+                    }
+                    ForEach(sortedMembers.prefix(6)) { m in
                         HStack(spacing: 6) {
-                            Text(m.name).lineLimit(1).foregroundStyle(.primary)
+                            Text(m.scriptHint ?? m.name).lineLimit(1).foregroundStyle(.primary)
                             if m.cpuCores >= 0.25 {
                                 Text("\(Int((m.cpuCores * 100).rounded()))%").font(.system(size: 10)).foregroundStyle(.tertiary)
                             }
                             Spacer(minLength: 4)
                             Text(Format.bytes(m.footprintBytes, base: .binary)).monospacedDigit()
-                            if m.cpuCores >= 0.25 && Grouping.bundlePath(of: m.path) == nil && !Protection.isProtected(pid: m.pid, name: m.name) {
+                            // Demoted Pause: only offer on child worker processes (never on the root agent itself).
+                            if m.key != tree.root && m.cpuCores >= 0.25 && Grouping.bundlePath(of: m.path) == nil && !Protection.isProtected(pid: m.pid, name: m.name) {
                                 if model.pauseRegistry.contains(m.key) {
                                     Button("Resume") { model.resumeWorker(m.key, name: m.name) }.buttonStyle(PillButton())
                                 } else {
@@ -337,23 +365,37 @@ struct AgentTreeRow: View {
                             }
                         }
                     }
+                    if sortedMembers.count > 6 {
+                        Text("+ \(sortedMembers.count - 6) more").foregroundStyle(.tertiary)
+                    }
                     if tree.isKeepingAwake {
                         Label("Keeping your Mac awake", systemImage: "moon.zzz.fill").foregroundStyle(Palette.orange)
                     }
                     if !tree.isProtected {
+                        let stopID = "stopAgent:\(rowID)"
+                        let needsForce = model.stubbornIDs.contains(stopID)
+                        let hostedSessions = tree.kind == .agentHost ? model.agents.filter { $0.hostName == tree.name } : []
+                        let stopDetail: String = {
+                            var s = "Stops \(tree.members.count) process\(tree.members.count == 1 ? "" : "es") using \(Format.bytes(tree.footprintBytes, base: .binary))."
+                            if !hostedSessions.isEmpty {
+                                let names = Array(Set(hostedSessions.map(\.name))).sorted().joined(separator: ", ")
+                                s += " May also close \(hostedSessions.count) hosted session\(hostedSessions.count == 1 ? "" : "s") (\(names))."
+                            }
+                            return s
+                        }()
                         HStack {
                             Spacer()
                             InlineActionButton(
                                 model: model,
-                                id: "stopAgent:\(rowID)",
-                                label: "Stop",
-                                confirmLabel: "Confirm Stop",
-                                busyLabel: "Stopping…",
-                                title: "Stop \(tree.name)?",
-                                detail: "Stops \(tree.members.count) process\(tree.members.count == 1 ? "" : "es") using \(Format.bytes(tree.footprintBytes, base: .binary)).",
+                                id: stopID,
+                                label: needsForce ? "Force Quit" : "Stop",
+                                confirmLabel: needsForce ? "Confirm Force" : "Confirm Stop",
+                                busyLabel: needsForce ? "Forcing…" : "Stopping…",
+                                title: needsForce ? "Force quit \(tree.name)?" : "Stop \(tree.name)?",
+                                detail: needsForce ? "Immediately terminates \(tree.members.count) process\(tree.members.count == 1 ? "" : "es"). Unsaved work will be lost." : stopDetail,
                                 destructive: true,
-                                translucent: true
-                            ) { model.stopAgentTree(tree, actionID: "stopAgent:\(rowID)") }
+                                translucent: !needsForce
+                            ) { model.stopAgentTree(tree, force: needsForce, actionID: stopID) }
                         }
                         .padding(.top, 3)
                     }
@@ -415,17 +457,19 @@ struct LeftoversRow: View {
                             Spacer(minLength: 4)
                             Text(Format.bytes(t.footprintBytes, base: .binary)).monospacedDigit()
                             if !t.isProtected {
+                                let lid = "leftover:\(t.root.pid):\(t.root.start)"
+                                let needsForce = model.stubbornIDs.contains(lid)
                                 InlineActionButton(
                                     model: model,
-                                    id: "leftover:\(t.root.pid):\(t.root.start)",
-                                    label: "Quit",
-                                    confirmLabel: "Confirm",
-                                    busyLabel: "Quitting…",
-                                    title: "Quit \(t.name)?",
-                                    detail: t.formerOwner.map { "Detached after \($0) exited." } ?? "Using \(Format.bytes(t.footprintBytes, base: .binary)).",
+                                    id: lid,
+                                    label: needsForce ? "Force" : "Quit",
+                                    confirmLabel: needsForce ? "Confirm Force" : "Confirm",
+                                    busyLabel: needsForce ? "Forcing…" : "Quitting…",
+                                    title: needsForce ? "Force quit \(t.name)?" : "Quit \(t.name)?",
+                                    detail: needsForce ? "Immediately kills \(t.members.count) process\(t.members.count == 1 ? "" : "es")." : (t.formerOwner.map { "Detached after \($0) exited." } ?? "Using \(Format.bytes(t.footprintBytes, base: .binary))."),
                                     destructive: true,
-                                    translucent: true
-                                ) { model.quitLeftovers([t], actionID: "leftover:\(t.root.pid):\(t.root.start)") }
+                                    translucent: !needsForce
+                                ) { model.quitLeftovers([t], force: needsForce, actionID: lid) }
                             }
                         }
                     }
@@ -586,11 +630,15 @@ struct StorageBreakdownView: View {
             if let capacity = store.capacity ?? model.snapshot.storage {
                 StorageCapacityCard(reading: capacity, reclaimableBytes: store.clutter?.safeBytes ?? 0)
             }
-            if let report = store.clutter, !report.items.isEmpty {
+            if let report = store.clutter, (!report.items.isEmpty || report.configError != nil) {
                 SectionLabel(title: "Reclaimable") {
                     HStack(spacing: 5) {
                         if store.scanningClutter { ProgressView().controlSize(.mini) }
-                        Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
+                        if report.configError != nil {
+                            Text("Config error").foregroundStyle(Palette.orange)
+                        } else {
+                            Text(report.safeBytes > 0 ? "Up to \(Format.bytes(report.safeBytes, base: .decimal)) safe" : "Review")
+                        }
                     }
                 }
                 ReclaimableCard(model: model, report: report)
@@ -676,7 +724,17 @@ struct ReclaimableCard: View {
     let report: ClutterReport
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            if let err = report.configError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11)).foregroundStyle(Palette.orange)
+                    Text("Cleanup paused: \(err)")
+                        .font(Typo.small).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 6)
+            }
             ForEach(ClutterCategory.allCases, id: \.self) { cat in
                 let items = report.items.filter { $0.category == cat }
                 if !items.isEmpty {
@@ -817,8 +875,8 @@ struct ClutterItemRow: View {
                         let actionID = "cleanOne:\(item.id)"
                         let detailText: String = {
                             if useGit { return "Removes clean, merged worktree via Git." }
-                            if permanentDelete { return "Permanently deletes cache and frees space immediately; rebuilds automatically." }
-                            if item.category == .worktree { return "Moves worktree to Trash (recoverable) and prunes Git metadata." }
+                            if permanentDelete { return "Permanently deletes cache and frees space immediately; can be rebuilt or reinstalled." }
+                            if item.category == .worktree { return "Moves worktree to Trash (recoverable without pruning Git metadata)." }
                             return "Large model cache — moves to Trash; re-downloading may take time."
                         }()
                         InlineActionButton(

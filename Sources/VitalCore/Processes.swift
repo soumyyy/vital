@@ -74,17 +74,20 @@ public struct ProcessRow: Identifiable, Sendable {
     public var diskWrittenTotal: UInt64   // bytes written since the process started
     public var lineage: ProcessLineage?
     public var growth: MemoryGrowth?
+    /// Sanitized script/package identity for interpreter processes (`node`, `python3`, `bun`) derived once from KERN_PROCARGS2.
+    /// Never stores full argument lists, environment variables, or secrets.
+    public var scriptHint: String?
     public var id: ProcessKey { key }
     public var pid: Int32 { key.pid }
     public init(key: ProcessKey, name: String, path: String, responsiblePid: Int32? = nil,
                 cpuCores: Double = 0, footprintBytes: UInt64 = 0, watts: Double? = nil, wakeupsPerSec: Double = 0,
                 diskReadBytesPerSec: Double = 0, diskWriteBytesPerSec: Double = 0, diskWrittenTotal: UInt64 = 0,
-                lineage: ProcessLineage? = nil, growth: MemoryGrowth? = nil) {
+                lineage: ProcessLineage? = nil, growth: MemoryGrowth? = nil, scriptHint: String? = nil) {
         self.diskReadBytesPerSec = diskReadBytesPerSec; self.diskWriteBytesPerSec = diskWriteBytesPerSec
         self.diskWrittenTotal = diskWrittenTotal
         self.key = key; self.name = name; self.path = path; self.responsiblePid = responsiblePid
         self.cpuCores = cpuCores; self.footprintBytes = footprintBytes; self.watts = watts; self.wakeupsPerSec = wakeupsPerSec
-        self.lineage = lineage; self.growth = growth
+        self.lineage = lineage; self.growth = growth; self.scriptHint = scriptHint
     }
 }
 

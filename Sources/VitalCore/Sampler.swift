@@ -25,6 +25,7 @@ public final class Sampler {
     private var lastSwap: (bytes: UInt64, time: Date)?
     private var lastPageIns: (count: UInt64, time: Date)?
     private var lastStorage: (reading: StorageReading, time: Date)?
+    private var lastClosedParentScan: Date = .distantPast
     private var primedProcesses = false
     private var primedAt: Date?
     private var observers: [NSObjectProtocol] = []
@@ -83,10 +84,11 @@ public final class Sampler {
             mode = newMode
             multiplier = 1
             if newMode == .closed {
-                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); leftoverClassifier.reset(); networkSampler.reset(); primedProcesses = false; primedAt = nil
+                // Keep leftoverClassifier across panel closes so observed parent exits survive!
+                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); networkSampler.reset(); primedProcesses = false; primedAt = nil
                 lastBattery = nil; lastBlockers = nil; lastUnresponsive = nil
             } else if let at = primedAt, Date().timeIntervalSince(at) > SamplerPolicy.primeFreshFor {
-                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); leftoverClassifier.reset(); primedProcesses = false; primedAt = nil   // too old to give a fair rate
+                processes.reset(); smoother.resetProcesses(); growthTracker.reset(); primedProcesses = false; primedAt = nil   // too old to give a fair rate
             }
             if running {
                 scheduleTimer(); tick()
@@ -202,6 +204,9 @@ public final class Sampler {
                 }
                 unresponsive = lastUnresponsive?.pids ?? []
             }
+        } else if started.timeIntervalSince(lastClosedParentScan) >= 60 {
+            lastClosedParentScan = started
+            leftoverClassifier.observeParents(entries: ProcessSampler.sampleParentEntries())
         }
 
         let network = networkSampler.sample(at: started)          // a few counter reads: kept while closed for the 24 hour history

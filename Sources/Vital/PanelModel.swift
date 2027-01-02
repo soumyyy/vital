@@ -68,6 +68,9 @@ final class PanelModel: ObservableObject {
     @Published var inlineConfirm: InlineConfirmState?
     @Published var inlineConfirmReady = false
     @Published var busyIDs: Set<String> = []
+    /// Action IDs whose graceful Stop/Quit timed out (.stillRunning), unlocking an inline Force Quit fallback.
+    @Published var stubbornIDs: Set<String> = []
+    @Published var ollamaModels: [OllamaModel] = []
     @Published var toast: String?
     /// Chosen once per panel open so the top tiles never jump mid-session.
     @Published private(set) var showAgentsTab = false
@@ -242,18 +245,59 @@ final class PanelModel: ObservableObject {
         else { show(toast: Self.message(for: outcome, name: name, forced: false)) }
     }
 
-    func stopAgentTree(_ tree: AgentTree, actionID: String? = nil) {
+    func stopAgentTree(_ tree: AgentTree, force: Bool = false, actionID: String? = nil) {
         let isGUIApp = tree.members.first.flatMap { Grouping.bundlePath(of: $0.path) } != nil
         if let actionID { busyIDs.insert(actionID) }
         Task { [weak self] in
             guard let self else { return }
             defer { if let actionID { self.busyIDs.remove(actionID) } }
-            // Use gracefulQuit for `.app` roots (Cursor, T3 Code, LM Studio) so macOS can prompt to save.
-            let outcome = isGUIApp
-                ? await actions.quit(tree.members)
-                : await actions.quitTree(tree.members, force: false)
-            show(toast: Self.message(for: outcome, name: tree.name, forced: false))
+            let outcome: ActionOutcome
+            if force {
+                outcome = isGUIApp ? await actions.forceQuit(tree.members) : await actions.quitTree(tree.members, force: true)
+            } else {
+                // Use gracefulQuit for `.app` roots (Cursor, T3 Code, LM Studio) so macOS can prompt to save.
+                outcome = isGUIApp ? await actions.quit(tree.members) : await actions.quitTree(tree.members, force: false)
+            }
+            if let actionID {
+                if outcome == .stillRunning { self.stubbornIDs.insert(actionID) }
+                else { self.stubbornIDs.remove(actionID) }
+            }
+            show(toast: Self.message(for: outcome, name: tree.name, forced: force))
         }
+    }
+
+    func refreshOllamaModels() {
+        Task { [weak self] in
+            let models = await OllamaClient.loadedModels()
+            await MainActor.run { [weak self] in self?.ollamaModels = models }
+        }
+    }
+
+    func unloadOllamaModel(_ m: OllamaModel, actionID: String) {
+        busyIDs.insert(actionID)
+        Task { [weak self] in
+            let ok = await OllamaClient.unload(modelName: m.name)
+            let updated = await OllamaClient.loadedModels()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.busyIDs.remove(actionID)
+                self.ollamaModels = updated
+                if ok {
+                    let sz = m.sizeVRAMBytes > 0 ? " (~\(Format.bytes(m.sizeVRAMBytes, base: .binary)))" : ""
+                    self.show(toast: "Unloaded \(m.name) from Ollama\(sz).")
+                } else {
+                    self.show(toast: "Could not unload \(m.name) from Ollama.")
+                }
+            }
+        }
+    }
+
+    func icon(forBundle bundlePath: String) -> NSImage {
+        let key = bundlePath as NSString
+        if let cached = icons.object(forKey: key) { return cached }
+        let thumb = Self.thumbnail(of: NSWorkspace.shared.icon(forFile: bundlePath))
+        icons.setObject(thumb, forKey: key)
+        return thumb
     }
 
     func cleanSingleClutterItem(_ item: ClutterItem, actionID: String? = nil) {
@@ -283,7 +327,7 @@ final class PanelModel: ObservableObject {
                     if freedDelta >= 1_000_000 {
                         self.show(toast: "Deleted \(item.name) · +\(Format.bytes(freedDelta, base: .decimal)) free.")
                     } else {
-                        self.show(toast: "Deleted \(item.name) (blocks shared with active projects or macOS snapshots).")
+                        self.show(toast: "Deleted \(item.name). macOS may take a moment to update free space.")
                     }
                 case .removedViaGit(let b):
                     self.storage.removeClutterItems(ids: [item.id])
@@ -308,7 +352,6 @@ final class PanelModel: ObservableObject {
                 case .failed(let msg):
                     self.show(toast: "Could not remove \(item.name): \(msg)")
                 }
-                self.storage.rescanClutter(busy: self.snapshot.band != .calm)
             }
         }
     }
@@ -372,7 +415,7 @@ final class PanelModel: ObservableObject {
                     if freedDelta >= 1_000_000 {
                         parts.append("Cleared \(total) item\(total == 1 ? "" : "s") · +\(Format.bytes(freedDelta, base: .decimal)) free.")
                     } else {
-                        parts.append("Cleared \(total) item\(total == 1 ? "" : "s") (blocks shared with active projects or macOS snapshots).")
+                        parts.append("Cleared \(total) item\(total == 1 ? "" : "s"). macOS may take a moment to update free space.")
                     }
                 }
                 if finalTrashed > 0 {
@@ -380,7 +423,6 @@ final class PanelModel: ObservableObject {
                 }
                 if finalSkipped > 0 { parts.append("\(finalSkipped) skipped (in use or changed).") }
                 if !parts.isEmpty { self.show(toast: parts.joined(separator: " ")) }
-                self.storage.rescanClutter(busy: self.snapshot.band != .calm)
             }
         }
     }
@@ -417,11 +459,19 @@ final class PanelModel: ObservableObject {
             guard let self else { return }
             defer { if let actionID { self.busyIDs.remove(actionID) } }
             var goneCount = 0
+            var anyStillRunning = false
             var messages: [String] = []
             for t in trees {
                 let outcome = await actions.quitTree(t.members, force: force)
                 if outcome == .gone { goneCount += 1 }
-                else { messages.append(Self.message(for: outcome, name: t.name, forced: force)) }
+                else {
+                    if outcome == .stillRunning { anyStillRunning = true }
+                    messages.append(Self.message(for: outcome, name: t.name, forced: force))
+                }
+            }
+            if let actionID {
+                if anyStillRunning && !force { self.stubbornIDs.insert(actionID) }
+                else { self.stubbornIDs.remove(actionID) }
             }
             if messages.isEmpty {
                 let text = trees.count == 1 ? "\(trees[0].name) quit." : "Quit \(goneCount) leftover process\(goneCount == 1 ? "" : "es")."

@@ -248,7 +248,47 @@ import Testing
     let canonical = URL(fileURLWithPath: cacheDir.path).resolvingSymlinksInPath().path
     #expect(ClutterActions.deleteCache(cacheItem, activeCWDs: [canonical], allowUserOverride: true) == .inUse)
 
-    // Permanently deletes when user overrides and no live CWD
-    #expect(ClutterActions.deleteCache(cacheItem, activeCWDs: [], allowUserOverride: true) == .deleted(bytes: 8_000))
+    // Refuses live owning tool EVEN with allowUserOverride: true
+    let ddItem = ClutterItem(id: "dd", name: "Xcode DerivedData", path: cacheDir.path,
+                             category: .globalCache, safety: .review, rebuildCost: .localRebuild,
+                             estimatedBytes: 8_000, detail: "recent · 1d")
+    #expect(ClutterActions.deleteCache(ddItem, activeCWDs: [], runningToolNames: ["xcodebuild"], allowUserOverride: true, home: tmp.path) == .inUse)
+
+    // Invalid config.json fails closed in both scan and deleteCache
+    let cfgDir = tmp.appendingPathComponent(".config/vital")
+    try fm.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+    let cfgFile = cfgDir.appendingPathComponent("config.json")
+    try Data("{ bad json".utf8).write(to: cfgFile)
+    let badScan = ClutterAudit.scan(home: tmp.path, devRoots: [tmp.path], includeGlobalCaches: false, activeCWDs: [], runningToolNames: [])
+    #expect(badScan.configError != nil)
+    #expect(badScan.items.isEmpty)
+    if case .unsafe = ClutterActions.deleteCache(cacheItem, activeCWDs: [], runningToolNames: [], allowUserOverride: true, home: tmp.path) {
+        // expected
+    } else {
+        Issue.record("deleteCache must fail closed on invalid config.json")
+    }
+
+    // Normalized excludePaths (`~/.../` with trailing slash) protects targets
+    try Data("{\"excludePaths\":[\"~/gradle-cache/\"]}".utf8).write(to: cfgFile)
+    if case .unsafe = ClutterActions.deleteCache(cacheItem, activeCWDs: [], runningToolNames: [], allowUserOverride: true, home: tmp.path) {
+        // expected
+    } else {
+        Issue.record("deleteCache must honor normalized excludePaths")
+    }
+    try fm.removeItem(at: cfgFile)
+
+    // Permanently deletes when user overrides and no live CWD / owning tool
+    #expect(ClutterActions.deleteCache(cacheItem, activeCWDs: [], runningToolNames: [], allowUserOverride: true, home: tmp.path) == .deleted(bytes: 8_000))
     #expect(!fm.fileExists(atPath: cacheDir.path))
+
+    // ClutterReport.merging preserves untouched categories
+    let existing = ClutterReport(items: [
+        ClutterItem(id: "wt:1", name: "wt1", path: "/a", category: .worktree, safety: .safe, rebuildCost: .gitWorktree, estimatedBytes: 100, detail: "clean"),
+        ClutterItem(id: "g:1", name: "old-global", path: "/b", category: .globalCache, safety: .safe, rebuildCost: .networkRedownload, estimatedBytes: 200, detail: "old")
+    ])
+    let partial = ClutterReport(items: [
+        ClutterItem(id: "g:2", name: "new-global", path: "/c", category: .globalCache, safety: .safe, rebuildCost: .networkRedownload, estimatedBytes: 300, detail: "new")
+    ])
+    let merged = existing.merging(partial: partial, replacingCategories: [.globalCache, .modelCache])
+    #expect(merged.items.map(\.id) == ["g:2", "wt:1"])
 }

@@ -272,11 +272,21 @@ struct FloatingPill: View {
     }
 
     private func installAgentSkill() {
-        let results = AgentSkill.install(force: true)
+        let results = AgentSkill.install(force: false)
         let installed = results.filter { $0.status == "installed" }
+        let skipped = results.filter { $0.status == "skipped_exists" }
+        let cliNote: String = {
+            switch AgentSkill.checkCLIOnPath() {
+            case .ready: return ""
+            case .outdated(let p): return " Note: \(p) is outdated — update your vital link."
+            case .missing: return " Note: add Vital's CLI to PATH so agents can run `vital`."
+            }
+        }()
         if !installed.isEmpty {
             let names = installed.map { $0.path.contains(".codex") ? "Codex" : "Claude Code" }.joined(separator: " & ")
-            model.show(toast: "Installed Vital skill for \(names).")
+            model.show(toast: "Installed Vital skill for \(names).\(cliNote)")
+        } else if !skipped.isEmpty {
+            model.show(toast: "Vital skill already installed (run `vital skill install --force` to overwrite).\(cliNote)")
         } else {
             model.show(toast: "Could not write SKILL.md. Try Copy SKILL.md instead.")
         }

@@ -95,6 +95,33 @@ public enum AgentReport {
         public var items: [ClutterItem]
     }
 
+    public struct Agents: Codable, Equatable {
+        public struct AgentItem: Codable, Equatable {
+            public var name: String
+            public var kind: String
+            public var pid: Int32
+            public var host: String?
+            public var repo: String?
+            public var ports: [UInt16]
+            public var memoryBytes: UInt64
+            public var cpuPercent: Double
+            public var processCount: Int
+            public var keepingAwake: Bool
+        }
+        public struct LeftoverItem: Codable, Equatable {
+            public var name: String
+            public var confidence: String
+            public var pid: Int32
+            public var formerOwner: String?
+            public var memoryBytes: UInt64
+            public var processCount: Int
+        }
+        public var schema: Int
+        public var generatedAt: String
+        public var agents: [AgentItem]
+        public var leftovers: [LeftoverItem]
+    }
+
     public struct History: Codable, Equatable {
         public struct Stats: Codable, Equatable { public var mean: Double, peak: Double, low: Double, latest: Double }
         public var schema: Int
@@ -191,6 +218,24 @@ public enum AgentReport {
         Ports(schema: schema, generatedAt: iso(now), ports: list)
     }
 
+    public static func agents(_ s: Snapshot) -> Agents {
+        let ag = s.agents.map { a in
+            Agents.AgentItem(
+                name: a.name, kind: a.kind.rawValue, pid: a.root.pid,
+                host: a.hostName, repo: a.repoName, ports: a.ports,
+                memoryBytes: a.footprintBytes, cpuPercent: round1(a.cpuCores * 100),
+                processCount: a.members.count, keepingAwake: a.isKeepingAwake
+            )
+        }
+        let lo = s.leftovers.map { l in
+            Agents.LeftoverItem(
+                name: l.name, confidence: l.confidence.rawValue, pid: l.root.pid,
+                formerOwner: l.formerOwner, memoryBytes: l.footprintBytes, processCount: l.members.count
+            )
+        }
+        return Agents(schema: schema, generatedAt: iso(s.date), agents: ag, leftovers: lo)
+    }
+
     public static func clutter(_ report: ClutterReport) -> Clutter {
         Clutter(schema: schema, generatedAt: iso(report.generatedAt), staleDays: report.staleDays,
                 safeBytes: report.safeBytes, totalBytes: report.totalBytes, items: report.items)
@@ -268,6 +313,28 @@ public enum AgentReport {
         guard !r.ports.isEmpty else { return "No listening TCP ports found for your user." }
         let rows = r.ports.map { p in [":\(p.port)", p.address, p.processName, "\(p.pid)", p.cwd.map { ($0 as NSString).lastPathComponent } ?? "-"] }
         return table([["PORT", "ADDR", "PROCESS", "PID", "DIR"]] + rows, alignRight: [3])
+    }
+
+    public static func text(_ r: Agents) -> String {
+        var out: [String] = []
+        if r.agents.isEmpty {
+            out.append("No active coding agents or local AI runtimes detected.")
+        } else {
+            let rows = r.agents.map { a -> [String] in
+                let ctx = [a.host.map { "via \($0)" }, a.repo].compactMap { $0 }.joined(separator: " · ")
+                let ports = a.ports.isEmpty ? "-" : a.ports.prefix(3).map { ":\($0)" }.joined(separator: " ")
+                return [a.name, a.kind, ctx.isEmpty ? "-" : ctx, Format.bytes(a.memoryBytes, base: .binary), "\(a.processCount)", ports]
+            }
+            out.append(table([["AGENT", "KIND", "CONTEXT", "MEMORY", "PROCS", "PORTS"]] + rows, alignRight: [3, 4]))
+        }
+        if !r.leftovers.isEmpty {
+            let lrows = r.leftovers.map { l in
+                [l.name, l.confidence, l.formerOwner ?? "-", Format.bytes(l.memoryBytes, base: .binary), "\(l.processCount)"]
+            }
+            out.append("\nLeftover background processes:")
+            out.append(table([["PROCESS", "CONFIDENCE", "FORMER OWNER", "MEMORY", "PROCS"]] + lrows, alignRight: [3, 4]))
+        }
+        return out.joined(separator: "\n")
     }
 
     public static func text(_ r: Clutter) -> String {

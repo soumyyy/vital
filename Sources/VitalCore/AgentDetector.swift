@@ -174,7 +174,12 @@ public enum AgentDetector {
                 repoName = (cwd as NSString).lastPathComponent
             }
 
-            let displayName = item.rule.kind == .mcpServer ? item.root.name : item.rule.displayName
+            let displayName: String = {
+                if item.rule.kind == .mcpServer {
+                    return item.root.scriptHint ?? item.root.name
+                }
+                return item.rule.displayName
+            }()
             return AgentTree(
                 root: item.root.key,
                 name: displayName,
@@ -221,6 +226,8 @@ public enum AgentDetector {
         let name = row.name.lowercased()
         let bundleName = Grouping.bundlePath(of: row.path).map { ($0 as NSString).lastPathComponent.lowercased() }
         let pathComponents = row.path.lowercased().split(separator: "/").map(String.init)
+        let hint = row.scriptHint?.lowercased()
+        let hintLast = hint?.split(separator: "/").last.map(String.init)
 
         // Native Claude Code binary resolves to `~/.local/share/claude/versions/<version>` (executable name is version string).
         for i in 0..<max(0, pathComponents.count - 1) {
@@ -234,10 +241,21 @@ public enum AgentDetector {
                 if name.hasPrefix("mcp-server") || name.hasPrefix("mcp_") || pathComponents.contains("@modelcontextprotocol") {
                     return rule
                 }
+                if let h = hint, let hl = hintLast {
+                    if h.hasPrefix("@modelcontextprotocol/") || hl.hasPrefix("mcp-server") || hl.hasPrefix("mcp_") || hl.hasSuffix("-mcp") {
+                        return rule
+                    }
+                }
                 continue
             }
             if rule.exactNames.contains(name) { return rule }
             if let b = bundleName, rule.exactBundles.contains(b) { return rule }
+            if let h = hint, let hl = hintLast {
+                if rule.exactNames.contains(h) || rule.exactNames.contains(hl) { return rule }
+                // Handle `@anthropic-ai/claude-code` or `@openai/codex` style scoped packages
+                if rule.displayName == "Claude Code" && (h == "@anthropic-ai/claude-code" || hl == "claude-code") { return rule }
+                if rule.displayName == "Gemini CLI" && (h == "@google/gemini-cli" || hl == "gemini") { return rule }
+            }
         }
         return nil
     }

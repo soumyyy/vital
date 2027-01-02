@@ -18,6 +18,7 @@ final class StorageStore: ObservableObject {
     private var generation = 0
     private var clutterGeneration = 0
     private var cancelFlag: AtomicFlag?
+    private var clutterCancelFlag: AtomicFlag?
     private let names = StorageSampler.defaultDefinitions().map(\.name)
     private static let consentKey = "vital.storage.consented"
     private static var clutterCacheURL: URL {
@@ -92,29 +93,37 @@ final class StorageStore: ObservableObject {
     }
 
     func rescanClutter(busy: Bool) {
+        clutterCancelFlag?.set()
+        let flag = AtomicFlag()
+        clutterCancelFlag = flag
         clutterGeneration += 1
         let gen = clutterGeneration
         let cacheURL = Self.clutterCacheURL
         scanningClutter = true
         let qos: QualityOfService = busy ? .background : .userInitiated
         let thread = Thread { [weak self] in
-            let report = ClutterAudit.scan(progress: { partial in
+            let report = ClutterAudit.scan(isCancelled: { flag.isSet }, progress: { partial, replaced in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.clutterGeneration == gen else { return }
-                        self.clutter = partial
+                        guard let self, self.clutterGeneration == gen, !flag.isSet else { return }
+                        if let existing = self.clutter, replaced.count < ClutterCategory.allCases.count {
+                            self.clutter = existing.merging(partial: partial, replacingCategories: replaced)
+                        } else {
+                            self.clutter = partial
+                        }
                     }
                 }
             })
-            if let data = try? JSONEncoder().encode(report) {
-                try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: cacheURL, options: .atomic)
-            }
+            guard !flag.isSet else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.clutterGeneration == gen else { return }
+                    guard let self, self.clutterGeneration == gen, !flag.isSet else { return }
                     self.clutter = report
                     self.scanningClutter = false
+                    if let data = try? JSONEncoder().encode(report) {
+                        try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? data.write(to: cacheURL, options: .atomic)
+                    }
                 }
             }
         }
@@ -134,6 +143,12 @@ final class StorageStore: ObservableObject {
 
     /// Called when the panel closes. Keeps finished categories; unfinished ones go back to waiting.
     func cancel() {
+        if scanningClutter {
+            clutterCancelFlag?.set()
+            clutterCancelFlag = nil
+            clutterGeneration += 1
+            scanningClutter = false
+        }
         guard scanning else { return }
         stop()
         if let b = breakdown {

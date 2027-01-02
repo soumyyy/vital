@@ -21,12 +21,18 @@ enum AgentCLI {
         case .budget: report(command) { s in
             let b = AgentReport.budget(s)
             return command.json ? AgentReport.json(b) : AgentReport.text(b) }
+        case .agents: report(command) { s in
+            let a = AgentReport.agents(s)
+            return command.json ? AgentReport.json(a) : AgentReport.text(a) }
         case .ports:
             let p = AgentReport.ports(PortsSampler.sample())
             print(command.json ? AgentReport.json(p) : AgentReport.text(p))
         case .clutter(let staleDays):
             let c = AgentReport.clutter(ClutterAudit.scan(staleDays: staleDays))
             print(command.json ? AgentReport.json(c) : AgentReport.text(c))
+        case .run(let cmd, let slots, let timeout):
+            let code = RunGate.acquireAndExec(command: cmd, requestedSlots: slots, timeoutSeconds: timeout)
+            exit(code)
         case .skill(let install, let force):
             if install {
                 let res = AgentSkill.install(force: force)

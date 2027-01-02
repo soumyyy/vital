@@ -45,6 +45,22 @@ public final class LeftoverClassifier {
         confirmedDetached.removeAll()
     }
 
+    /// Lightweight observation pass (run every ~60s while the panel is closed) that tracks parent PIDs
+    /// and detects when a previously seen parent exits and its child is reparented to PID 1.
+    public func observeParents(entries: [(key: ProcessKey, ppid: Int32, name: String, uid: UInt32)], currentUID: UInt32 = getuid()) {
+        let liveKeys = Set(entries.map(\.key))
+        let nameByPid = Dictionary(entries.map { ($0.key.pid, $0.name) }, uniquingKeysWith: { first, _ in first })
+        observedParents = observedParents.filter { liveKeys.contains($0.key) }
+        confirmedDetached = confirmedDetached.filter { liveKeys.contains($0.key) }
+        for e in entries where e.uid == currentUID {
+            if e.ppid > 1 {
+                observedParents[e.key] = SeenParent(ppid: e.ppid, ownerName: nameByPid[e.ppid])
+            } else if e.ppid == 1, let prev = observedParents[e.key], nameByPid[prev.ppid] == nil {
+                confirmedDetached[e.key] = prev.ownerName
+            }
+        }
+    }
+
     /// Classifies leftover process trees for the current user.
     public func classify(
         rows: [ProcessRow],
@@ -145,9 +161,16 @@ public final class LeftoverClassifier {
             let totalCPU = members.reduce(0.0) { $0 + $1.cpuCores }
             let isProtected = members.contains { Protection.isProtected(pid: $0.pid, name: $0.name, selfPid: selfPid) }
 
+            let displayName: String = {
+                if let hint = cand.row.scriptHint, ProcessSampler.isScriptInterpreter(cand.row.name) {
+                    return "\(hint) (\(cand.row.name))"
+                }
+                return cand.row.name
+            }()
+
             trees.append(LeftoverTree(
                 root: cand.row.key,
-                name: cand.row.name,
+                name: displayName,
                 members: members,
                 formerOwner: cand.formerOwner,
                 confidence: cand.confidence,
@@ -182,10 +205,13 @@ public final class LeftoverClassifier {
         return out
     }
 
-    /// Matches whole executable name or whole path components (never arbitrary substrings like "invite" -> "vite").
+    /// Matches whole executable name, whole path components, or sanitized scriptHint tokens (never arbitrary substrings like "invite" -> "vite").
     public static func isKnownHelper(_ row: ProcessRow) -> Bool {
         let execName = row.name.lowercased()
-        let components = row.path.lowercased().split(separator: "/").map(String.init)
+        var components = row.path.lowercased().split(separator: "/").map(String.init)
+        if let hint = row.scriptHint?.lowercased() {
+            components.append(contentsOf: hint.split(separator: "/").map(String.init))
+        }
         return knownHelperMarkers.contains { marker in
             if execName == marker || execName.hasPrefix(marker + "-") || execName.hasPrefix(marker + "_") || execName.hasSuffix("-" + marker) {
                 return true

@@ -49,11 +49,34 @@ public struct ClutterReport: Codable, Equatable, Sendable {
     public var staleDays: Int
     public var scannedRoots: [String]
     public var items: [ClutterItem]
+    public var configError: String?
     public var safeBytes: UInt64 { items.filter { $0.safety == .safe }.reduce(0) { $0 + $1.estimatedBytes } }
     public var totalBytes: UInt64 { items.reduce(0) { $0 + $1.estimatedBytes } }
-    public init(generatedAt: Date = Date(), staleDays: Int = 7, scannedRoots: [String] = [], items: [ClutterItem] = []) {
-        self.generatedAt = generatedAt; self.staleDays = staleDays; self.scannedRoots = scannedRoots; self.items = items
+    public init(generatedAt: Date = Date(), staleDays: Int = 7, scannedRoots: [String] = [],
+                items: [ClutterItem] = [], configError: String? = nil) {
+        self.generatedAt = generatedAt; self.staleDays = staleDays
+        self.scannedRoots = scannedRoots; self.items = items; self.configError = configError
     }
+
+    /// Merges a partial category phase into an existing report without dropping categories not yet refreshed.
+    public func merging(partial: ClutterReport, replacingCategories: Set<ClutterCategory>) -> ClutterReport {
+        let kept = items.filter { !replacingCategories.contains($0.category) }
+        let added = partial.items.filter { replacingCategories.contains($0.category) }
+        let merged = (kept + added).sorted { $0.estimatedBytes > $1.estimatedBytes }
+        return ClutterReport(
+            generatedAt: partial.generatedAt,
+            staleDays: partial.staleDays,
+            scannedRoots: partial.scannedRoots.isEmpty ? scannedRoots : partial.scannedRoots,
+            items: merged,
+            configError: partial.configError ?? configError
+        )
+    }
+}
+
+public enum ConfigLoadResult: Equatable, Sendable {
+    case missing
+    case loaded(VitalConfig)
+    case invalid(String)
 }
 
 /// Optional user configuration in `~/.config/vital/config.json`.
@@ -69,13 +92,39 @@ public struct VitalConfig: Codable, Equatable, Sendable {
         URL(fileURLWithPath: home).appendingPathComponent(".config/vital/config.json")
     }
 
-    public static func load(home: String = NSHomeDirectory()) -> VitalConfig {
-        let url = defaultURL(home: home)
-        guard let data = try? Data(contentsOf: url),
-              let cfg = try? JSONDecoder().decode(VitalConfig.self, from: data) else {
-            return VitalConfig()
+    /// Expands leading `~`, strips trailing slashes, and resolves symlinks for reliable path matching.
+    public static func normalizePath(_ raw: String, home: String = NSHomeDirectory()) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded: String
+        if trimmed == "~" {
+            expanded = home
+        } else if trimmed.hasPrefix("~/") {
+            expanded = home + String(trimmed.dropFirst())
+        } else {
+            expanded = trimmed
         }
-        return cfg
+        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+        if resolved.count > 1 && resolved.hasSuffix("/") {
+            return String(resolved.dropLast())
+        }
+        return resolved
+    }
+
+    public static func loadChecked(home: String = NSHomeDirectory()) -> ConfigLoadResult {
+        let url = defaultURL(home: home)
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        do {
+            let data = try Data(contentsOf: url)
+            let cfg = try JSONDecoder().decode(VitalConfig.self, from: data)
+            return .loaded(cfg)
+        } catch {
+            return .invalid("Invalid config.json: \(error.localizedDescription)")
+        }
+    }
+
+    public static func load(home: String = NSHomeDirectory()) -> VitalConfig {
+        if case .loaded(let cfg) = loadChecked(home: home) { return cfg }
+        return VitalConfig()
     }
 }
 
@@ -190,6 +239,16 @@ public enum ProcessCWD {
 public enum ClutterAudit {
     public static let minItemBytes: UInt64 = 10_000_000   // 10 MB floor to keep output quiet
 
+    public static func isPathExcluded(_ path: String, excluded: Set<String>, home: String = NSHomeDirectory()) -> Bool {
+        guard !excluded.isEmpty else { return false }
+        let norm = VitalConfig.normalizePath(path, home: home)
+        for raw in excluded {
+            let ex = VitalConfig.normalizePath(raw, home: home)
+            if norm == ex || norm.hasPrefix(ex + "/") { return true }
+        }
+        return false
+    }
+
     public static func scan(
         home: String = NSHomeDirectory(),
         devRoots: [String]? = nil,
@@ -200,45 +259,76 @@ public enum ClutterAudit {
         activeCWDs: Set<String>? = nil,
         runningToolNames: Set<String>? = nil,
         now: Date = Date(),
-        progress: ((ClutterReport) -> Void)? = nil
+        isCancelled: (() -> Bool)? = nil,
+        progress: ((ClutterReport, Set<ClutterCategory>) -> Void)? = nil
     ) -> ClutterReport {
-        let cfg = VitalConfig.load(home: home)
+        let cfgResult = VitalConfig.loadChecked(home: home)
+        let cfg: VitalConfig
+        let configError: String?
+        switch cfgResult {
+        case .missing:
+            cfg = VitalConfig(); configError = nil
+        case .loaded(let loaded):
+            cfg = loaded; configError = nil
+        case .invalid(let msg):
+            // Fail closed: if config.json cannot be parsed, exclusions may be missing, so refuse to mark anything safe.
+            return ClutterReport(generatedAt: now, staleDays: staleDays ?? 7, scannedRoots: [], items: [], configError: msg)
+        }
+
         let effectiveStale = staleDays ?? cfg.staleDays ?? 7
-        let roots = devRoots ?? cfg.devRoots ?? ClutterRegistry.defaultDevRoots(home: home)
-        let excluded = excludePaths.union(cfg.excludePaths ?? [])
+        let rawRoots = devRoots ?? cfg.devRoots ?? ClutterRegistry.defaultDevRoots(home: home)
+        let roots = rawRoots.map { VitalConfig.normalizePath($0, home: home) }
+        let excluded = Set(excludePaths.union(cfg.excludePaths ?? []).map { VitalConfig.normalizePath($0, home: home) })
         let liveCWDs = activeCWDs ?? ProcessCWD.activeDirectories()
         let liveTools = runningToolNames ?? currentRunningProcessNames()
 
-        var items: [ClutterItem] = []
+        var globalItems: [ClutterItem] = []
+        var projectItems: [ClutterItem] = []
+        var wtItems: [ClutterItem] = []
 
-        func emit() {
-            guard let progress else { return }
-            let sorted = items.sorted { $0.estimatedBytes > $1.estimatedBytes }
-            progress(ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: sorted))
+        func makeReport(_ list: [ClutterItem]) -> ClutterReport {
+            let sorted = list.sorted { $0.estimatedBytes > $1.estimatedBytes }
+            return ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: sorted, configError: configError)
         }
 
-        // Phase 1 (fastest): Global dev/AI caches measured in parallel across 4 workers -> instant first results!
+        // Phase 1 (fastest): Global dev/AI caches measured in parallel -> instant first results!
         if includeGlobalCaches {
-            items.append(contentsOf: scanGlobalCachesParallel(home: home, excluded: excluded, activeCWDs: liveCWDs,
-                                                              runningTools: liveTools, staleDays: effectiveStale,
-                                                              minBytes: minBytes, now: now))
-            emit()
+            if isCancelled?() == true { return makeReport([]) }
+            globalItems = scanGlobalCachesParallel(home: home, excluded: excluded, activeCWDs: liveCWDs,
+                                                   runningTools: liveTools, staleDays: effectiveStale,
+                                                   minBytes: minBytes, now: now)
+            if isCancelled?() != true {
+                progress?(makeReport(globalItems), [.globalCache, .modelCache])
+            }
         }
 
-        // Phase 2: Per-repo project build artifacts -> stream as soon as dev roots finish.
-        let (projectItems, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
-                                                    staleDays: effectiveStale, minBytes: minBytes, now: now)
-        items.append(contentsOf: projectItems)
-        if !projectItems.isEmpty { emit() }
+        if isCancelled?() == true { return makeReport(globalItems) }
+
+        // Phase 2: Per-repo project build artifacts.
+        let (rawProjects, gitRepos) = scanDevRoots(roots: roots, excluded: excluded, activeCWDs: liveCWDs,
+                                                   staleDays: effectiveStale, minBytes: minBytes, now: now,
+                                                   home: home, isCancelled: isCancelled)
+        projectItems = rawProjects
+        if isCancelled?() == true { return makeReport(globalItems + projectItems) }
 
         // Phase 3: Linked git worktrees.
-        let wtItems = scanWorktrees(repoRoots: gitRepos, allowedRoots: roots, excluded: excluded, activeCWDs: liveCWDs,
-                                    staleDays: effectiveStale, minBytes: minBytes, now: now)
-        items.append(contentsOf: wtItems)
+        wtItems = scanWorktrees(repoRoots: gitRepos, allowedRoots: roots, excluded: excluded, activeCWDs: liveCWDs,
+                                staleDays: effectiveStale, minBytes: minBytes, now: now, home: home,
+                                isCancelled: isCancelled)
 
-        items.sort { $0.estimatedBytes > $1.estimatedBytes }
-        let finalReport = ClutterReport(generatedAt: now, staleDays: effectiveStale, scannedRoots: roots, items: items)
-        progress?(finalReport)
+        // Deduplicate: drop project build artifacts that live inside a counted worktree so bytes aren't double-counted.
+        let wtPrefixes = wtItems.map { VitalConfig.normalizePath($0.path, home: home) + "/" }
+        if !wtPrefixes.isEmpty {
+            projectItems = projectItems.filter { item in
+                let p = VitalConfig.normalizePath(item.path, home: home)
+                return !wtPrefixes.contains { p.hasPrefix($0) }
+            }
+        }
+
+        let finalReport = makeReport(globalItems + projectItems + wtItems)
+        if isCancelled?() != true {
+            progress?(finalReport, Set(ClutterCategory.allCases))
+        }
         return finalReport
     }
 
@@ -250,7 +340,7 @@ public enum ClutterAudit {
         for rule in ClutterRegistry.globalRules {
             for rel in rule.relativePaths {
                 let path = home + "/" + rel
-                if !excluded.contains(path), fm.fileExists(atPath: path) {
+                if !isPathExcluded(path, excluded: excluded, home: home), fm.fileExists(atPath: path) {
                     targets.append((rule, path))
                 }
             }
@@ -318,49 +408,12 @@ public enum ClutterAudit {
         "Homebrew cache": ["brew"],
     ]
 
-    // MARK: global caches
-
-    static func scanGlobalCaches(home: String, excluded: Set<String>, activeCWDs: Set<String>,
-                                 runningTools: Set<String>, staleDays: Int,
-                                 minBytes: UInt64, now: Date) -> [ClutterItem] {
-        var out: [ClutterItem] = []
-        let fm = FileManager.default
-        for rule in ClutterRegistry.globalRules {
-            for rel in rule.relativePaths {
-                let path = home + "/" + rel
-                guard !excluded.contains(path), fm.fileExists(atPath: path) else { continue }
-                let (bytes, newest) = allocatedBytesAndNewestMtime(at: path)
-                guard bytes >= minBytes else { continue }
-                let age = newest.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) } ?? 0
-                let toolActive = (owningToolsByCacheName[rule.name] ?? []).contains { runningTools.contains($0) }
-                let active = toolActive || ProcessCWD.isPathActive(path, activeCWDs: activeCWDs)
-                let safety: ClutterSafety
-                let detail: String
-                if rule.defaultSafety == .manual {
-                    safety = .manual; detail = "re-download · manual"
-                } else if active {
-                    safety = .inUse; detail = "in use"
-                } else if rule.defaultSafety == .review {
-                    safety = .review; detail = "review · \(age)d"
-                } else if age >= staleDays {
-                    safety = .safe; detail = (rule.rebuildCost == .localRebuild ? "local rebuild" : "re-downloadable") + " · \(age)d"
-                } else {
-                    safety = .review; detail = "recent · \(age)d"
-                }
-                out.append(ClutterItem(
-                    id: "global:\(path)", name: rule.name, path: path,
-                    category: rule.category, safety: safety, rebuildCost: rule.rebuildCost,
-                    estimatedBytes: bytes, ageDays: age, detail: detail
-                ))
-            }
-        }
-        return out
-    }
-
     // MARK: per-repo project build artifacts
 
     static func scanDevRoots(roots: [String], excluded: Set<String>, activeCWDs: Set<String>,
-                             staleDays: Int, minBytes: UInt64, now: Date) -> ([ClutterItem], [String]) {
+                             staleDays: Int, minBytes: UInt64, now: Date,
+                             home: String = NSHomeDirectory(),
+                             isCancelled: (() -> Bool)? = nil) -> ([ClutterItem], [String]) {
         var items: [ClutterItem] = []
         var gitRepos: [String] = []
         var seenRepos = Set<String>()
@@ -369,7 +422,7 @@ public enum ClutterAudit {
         let ruleByDir = Dictionary(uniqueKeysWithValues: ClutterRegistry.projectRules.map { ($0.dirName, $0) })
 
         func walkDir(_ dir: String, depth: Int, enclosingRepo: String?) {
-            guard depth <= 3, !excluded.contains(dir) else { return }
+            guard depth <= 3, isCancelled?() != true, !isPathExcluded(dir, excluded: excluded, home: home) else { return }
             guard let kids = try? fm.contentsOfDirectory(atPath: dir) else { return }
             let kidSet = Set(kids)
 
@@ -390,7 +443,7 @@ public enum ClutterAudit {
                 guard rule.requiredSiblings.contains(where: { kidSet.contains($0) }) else { continue }
                 if rule.requiresLockfile && !ClutterRegistry.jsLockfiles.contains(where: { kidSet.contains($0) }) { continue }
                 let artifactPath = dir + "/" + dirName
-                guard !excluded.contains(artifactPath), seenArtifacts.insert(artifactPath).inserted else { continue }
+                guard !isPathExcluded(artifactPath, excluded: excluded, home: home), seenArtifacts.insert(artifactPath).inserted else { continue }
 
                 // Check git tracking against the enclosing repo (handles monorepos like ios/Pods and apps/web/node_modules).
                 // Fail closed: if git fails, mark for review rather than safe.
@@ -455,32 +508,33 @@ public enum ClutterAudit {
             || fm.fileExists(atPath: "/opt/homebrew/bin/git")
     }
 
-    static func isInsideAllowedRoots(_ path: String, allowedRoots: [String], excluded: Set<String>) -> Bool {
-        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-        for ex in excluded {
-            let exRes = URL(fileURLWithPath: ex).resolvingSymlinksInPath().path
-            if resolved == exRes || resolved.hasPrefix(exRes + "/") { return false }
-        }
+    static func isInsideAllowedRoots(_ path: String, allowedRoots: [String], excluded: Set<String>, home: String = NSHomeDirectory()) -> Bool {
+        if isPathExcluded(path, excluded: excluded, home: home) { return false }
+        let resolved = VitalConfig.normalizePath(path, home: home)
         return allowedRoots.contains { root in
-            let rRes = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+            let rRes = VitalConfig.normalizePath(root, home: home)
             return resolved == rRes || resolved.hasPrefix(rRes + "/")
         }
     }
 
     static func scanWorktrees(repoRoots: [String], allowedRoots: [String], excluded: Set<String>, activeCWDs: Set<String>,
-                              staleDays: Int, minBytes: UInt64, now: Date) -> [ClutterItem] {
+                              staleDays: Int, minBytes: UInt64, now: Date,
+                              home: String = NSHomeDirectory(),
+                              isCancelled: (() -> Bool)? = nil) -> [ClutterItem] {
         guard hasGitTools() else { return [] }
         var items: [ClutterItem] = []
         var seen = Set<String>()
 
         for repo in repoRoots {
+            if isCancelled?() == true { break }
             guard let raw = runGit(["worktree", "list", "--porcelain", "-z"], in: repo) else { continue }
             let entries = parseWorktreePorcelainZ(raw)
             // First entry in `git worktree list` is the main worktree; only inspect linked worktrees.
             for wt in entries.dropFirst() {
+                if isCancelled?() == true { break }
                 guard !wt.path.isEmpty, seen.insert(wt.path).inserted else { continue }
                 // Enforce consented dev roots so linked worktrees in Documents/Desktop/external volumes are never touched.
-                guard isInsideAllowedRoots(wt.path, allowedRoots: allowedRoots, excluded: excluded) else { continue }
+                guard isInsideAllowedRoots(wt.path, allowedRoots: allowedRoots, excluded: excluded, home: home) else { continue }
                 guard FileManager.default.fileExists(atPath: wt.path) else { continue }
                 let (bytes, newest) = allocatedBytesAndNewestMtime(at: wt.path)
                 guard bytes >= minBytes else { continue }

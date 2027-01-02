@@ -199,10 +199,11 @@ struct GroupRow: View {
                     id: "quit:\(group.id)",
                     label: "Quit",
                     confirmLabel: "Confirm",
+                    busyLabel: "Quitting…",
                     title: "Quit \(group.name)?",
                     detail: countNote + "The app can ask you to save first.",
                     destructive: false
-                ) { model.quitGroup(group, force: false) }
+                ) { model.quitGroup(group, force: false, actionID: "quit:\(group.id)") }
                 .opacity(forceArmed ? 0 : 1)
                 .disabled(forceArmed)
 
@@ -211,10 +212,11 @@ struct GroupRow: View {
                     id: "force:\(group.id)",
                     label: "Force Quit",
                     confirmLabel: "Confirm Force",
+                    busyLabel: "Stopping…",
                     title: "Force Quit \(group.name)?",
                     detail: countNote + "Unsaved work will be lost.",
                     destructive: true
-                ) { model.quitGroup(group, force: true) }
+                ) { model.quitGroup(group, force: true, actionID: "force:\(group.id)") }
                 .opacity(quitArmed ? 0 : 1)
                 .disabled(quitArmed)
             }
@@ -343,13 +345,14 @@ struct AgentTreeRow: View {
                             InlineActionButton(
                                 model: model,
                                 id: "stopAgent:\(rowID)",
-                                label: "Stop tree",
+                                label: "Stop",
                                 confirmLabel: "Confirm Stop",
-                                title: "Stop \(tree.name) tree?",
+                                busyLabel: "Stopping…",
+                                title: "Stop \(tree.name)?",
                                 detail: "Stops \(tree.members.count) process\(tree.members.count == 1 ? "" : "es") using \(Format.bytes(tree.footprintBytes, base: .binary)).",
                                 destructive: true,
                                 translucent: true
-                            ) { model.stopAgentTree(tree) }
+                            ) { model.stopAgentTree(tree, actionID: "stopAgent:\(rowID)") }
                         }
                         .padding(.top, 3)
                     }
@@ -416,11 +419,12 @@ struct LeftoversRow: View {
                                     id: "leftover:\(t.root.pid):\(t.root.start)",
                                     label: "Quit",
                                     confirmLabel: "Confirm",
+                                    busyLabel: "Quitting…",
                                     title: "Quit \(t.name)?",
                                     detail: t.formerOwner.map { "Detached after \($0) exited." } ?? "Using \(Format.bytes(t.footprintBytes, base: .binary)).",
                                     destructive: true,
                                     translucent: true
-                                ) { model.quitLeftovers([t]) }
+                                ) { model.quitLeftovers([t], actionID: "leftover:\(t.root.pid):\(t.root.start)") }
                             }
                         }
                     }
@@ -433,11 +437,12 @@ struct LeftoversRow: View {
                                 id: "leftover:allConfirmed",
                                 label: "Quit \(confirmed.count) confirmed",
                                 confirmLabel: "Confirm Quit",
+                                busyLabel: "Quitting…",
                                 title: "Quit \(confirmed.count) detached processes?",
                                 detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
                                 destructive: true,
                                 translucent: true
-                            ) { model.quitLeftovers(confirmed) }
+                            ) { model.quitLeftovers(confirmed, actionID: "leftover:allConfirmed") }
                         }
                         .padding(.top, 2)
                     }
@@ -636,11 +641,12 @@ struct ClutterCategoryRow: View {
                                 id: "clean:\(category.rawValue)",
                                 label: isWT ? "Remove \(safeItems.count) via Git" : "Move \(safeItems.count) to Trash",
                                 confirmLabel: isWT ? "Confirm Remove" : "Confirm Trash",
+                                busyLabel: isWT ? "Removing…" : "Moving…",
                                 title: isWT ? "Remove \(safeItems.count) clean worktree\(safeItems.count == 1 ? "" : "s")?" : "Move \(safeItems.count) item\(safeItems.count == 1 ? "" : "s") (\(Format.bytes(safeBytes, base: .decimal))) to Trash?",
                                 detail: isWT ? "Up to \(Format.bytes(safeBytes, base: .decimal)) freed via Git. Active/dirty worktrees stay untouched." : "Empty Trash afterward to reclaim space; rebuilds automatically.",
                                 destructive: isWT,
                                 translucent: isWT
-                            ) { model.cleanClutterItems(safeItems) }
+                            ) { model.cleanClutterItems(safeItems, actionID: "clean:\(category.rawValue)") }
                         }
                         .padding(.top, 3)
                     }

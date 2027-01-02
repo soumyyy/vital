@@ -27,6 +27,7 @@ struct InlineActionButton: View {
     let id: String
     let label: String
     let confirmLabel: String
+    var busyLabel: String = "Quitting…"
     let title: String
     let detail: String
     var destructive: Bool = false
@@ -34,10 +35,20 @@ struct InlineActionButton: View {
     var onConfirm: @MainActor () -> Void
 
     private var isArmed: Bool { model.inlineConfirm?.id == id }
+    private var isBusy: Bool { model.busyIDs.contains(id) }
 
     var body: some View {
         HStack(spacing: 5) {
-            if isArmed {
+            if isBusy {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    Text(busyLabel).font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                .accessibilityLabel(busyLabel)
+            } else if isArmed {
                 Button { model.cancelConfirm() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))

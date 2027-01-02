@@ -117,7 +117,6 @@ struct SlimIndicator: ViewModifier {
     let bottom: CGFloat
     @State private var m = ThumbMetrics()
     @State private var active = false
-    private var always: Bool { NSScroller.preferredScrollerStyle == .legacy }
 
     func body(content: Content) -> some View {
         content
@@ -125,7 +124,7 @@ struct SlimIndicator: ViewModifier {
                 let total = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom
                 let view = g.containerSize.height
                 let track = view - top - bottom
-                guard total > view + 1, track > 40 else { return ThumbMetrics() }
+                guard total > view + 6, track > 40 else { return ThumbMetrics() }
                 let h = max(28, track * view / total)
                 let off = g.contentOffset.y + g.contentInsets.top
                 let p = min(max(off / (total - view), 0), 1)
@@ -135,16 +134,16 @@ struct SlimIndicator: ViewModifier {
             }
             .onScrollPhaseChange { _, phase in
                 let idle = phase == .idle
-                withAnimation(.easeOut(duration: idle ? 0.45 : 0.1).delay(idle ? 0.6 : 0)) {
+                withAnimation(.easeOut(duration: idle ? 0.35 : 0.1).delay(idle ? 0.45 : 0)) {
                     active = !idle
                 }
             }
             .overlay(alignment: .topTrailing) {
                 Capsule()
-                    .fill(Color.primary.opacity(active ? 0.35 : 0.18))
+                    .fill(Color.primary.opacity(0.32))
                     .frame(width: 3, height: m.height)
                     .offset(x: -5, y: m.y)
-                    .opacity(m.height > 0 && (active || always) ? 1 : 0)
+                    .opacity(m.height > 0 && active ? 1 : 0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -156,8 +155,8 @@ extension View {
     func panelBackground() -> some View { modifier(PanelBackground()) }
     func card(radius: CGFloat = 14) -> some View { modifier(CardStyle(radius: radius)) }
     func floatingSurface(radius: CGFloat = 14) -> some View { modifier(FloatingSurface(radius: radius)) }
-    @ViewBuilder func slimIndicator(top: CGFloat, bottom: CGFloat) -> some View {
-        if #available(macOS 15, *) {
+    @ViewBuilder func slimIndicator(top: CGFloat, bottom: CGFloat, enabled: Bool = true) -> some View {
+        if enabled, #available(macOS 15, *) {
             self.modifier(SlimIndicator(top: top, bottom: bottom))
         } else {
             self

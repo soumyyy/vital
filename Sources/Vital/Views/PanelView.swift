@@ -47,7 +47,7 @@ struct PanelView: View {
             .contentMargins(.top, topInset, for: .scrollContent)
             .contentMargins(.bottom, bottomInset, for: .scrollContent)
             .modifier(ScrollFade(top: topInset, bottom: bottomInset))
-            .slimIndicator(top: topInset, bottom: bottomInset)
+            .slimIndicator(top: topInset, bottom: bottomInset, enabled: !model.overview)
             .frame(maxHeight: .infinity)
         }
         .overlay(alignment: .bottom) {
@@ -114,10 +114,11 @@ struct StatusLine: View {
                     id: "status:\(g.id)",
                     label: "Quit \(g.name)",
                     confirmLabel: "Confirm",
+                    busyLabel: "Quitting…",
                     title: "Quit \(g.name)?",
                     detail: "Asks \(g.name) to quit cleanly.",
                     destructive: false
-                ) { model.quitGroup(g, force: false) }
+                ) { model.quitGroup(g, force: false, actionID: "status:\(g.id)") }
                 .frame(minWidth: 76, alignment: .trailing)
                 .help("Quit \(g.name)")
             } else if model.tab == .memory, !model.confirmedLeftovers.isEmpty {
@@ -128,10 +129,11 @@ struct StatusLine: View {
                     id: "status:leftovers",
                     label: "Quit \(confirmed.count)",
                     confirmLabel: "Confirm",
+                    busyLabel: "Quitting…",
                     title: "Quit \(confirmed.count) leftover process\(confirmed.count == 1 ? "" : "es")?",
                     detail: "Using \(Format.bytes(bytes, base: .binary)). Parent exit was observed.",
                     destructive: false
-                ) { model.quitLeftovers(confirmed) }
+                ) { model.quitLeftovers(confirmed, actionID: "status:leftovers") }
                 .frame(minWidth: 70, alignment: .trailing)
             }
         }

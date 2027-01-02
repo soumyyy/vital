@@ -28,8 +28,8 @@ struct DetailsSection: View {
                 case .heat: HeatDetails(model: model)
                 case .agents:
                     VStack(alignment: .leading, spacing: 2) {
-                        DetailRow(label: "Active trees", value: "\(model.agents.count)")
-                        DetailRow(label: "Leftover trees", value: "\(model.leftovers.count)")
+                        DetailRow(label: "Active agents", value: "\(model.agents.count)")
+                        DetailRow(label: "Leftover processes", value: "\(model.leftovers.count)")
                         DetailRow(label: "Paused by Vital", value: "\(model.pausedEntries.count)")
                     }
                     .card()

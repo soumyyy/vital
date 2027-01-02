@@ -67,6 +67,7 @@ final class PanelModel: ObservableObject {
     @Published var pending: PendingAction?
     @Published var inlineConfirm: InlineConfirmState?
     @Published var inlineConfirmReady = false
+    @Published var busyIDs: Set<String> = []
     @Published var toast: String?
     /// Chosen once per panel open so the top tiles never jump mid-session.
     @Published private(set) var showAgentsTab = false
@@ -241,10 +242,12 @@ final class PanelModel: ObservableObject {
         else { show(toast: Self.message(for: outcome, name: name, forced: false)) }
     }
 
-    func stopAgentTree(_ tree: AgentTree) {
+    func stopAgentTree(_ tree: AgentTree, actionID: String? = nil) {
         let isGUIApp = tree.members.first.flatMap { Grouping.bundlePath(of: $0.path) } != nil
+        if let actionID { busyIDs.insert(actionID) }
         Task { [weak self] in
             guard let self else { return }
+            defer { if let actionID { self.busyIDs.remove(actionID) } }
             // Use gracefulQuit for `.app` roots (Cursor, T3 Code, LM Studio) so macOS can prompt to save.
             let outcome = isGUIApp
                 ? await actions.quit(tree.members)
@@ -253,9 +256,10 @@ final class PanelModel: ObservableObject {
         }
     }
 
-    func cleanClutterItems(_ items: [ClutterItem]) {
+    func cleanClutterItems(_ items: [ClutterItem], actionID: String? = nil) {
         let safe = items.filter { $0.safety == .safe }
         guard !safe.isEmpty else { return }
+        if let actionID { busyIDs.insert(actionID) }
         Task.detached(priority: .userInitiated) { [weak self] in
             var trashedBytes: UInt64 = 0
             var removedBytes: UInt64 = 0
@@ -275,6 +279,7 @@ final class PanelModel: ObservableObject {
             let finalSkipped = skipped
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                if let actionID { self.busyIDs.remove(actionID) }
                 var parts: [String] = []
                 if finalRemoved > 0 {
                     parts.append("Removed worktrees via Git (up to \(Format.bytes(finalRemoved, base: .decimal))).")
@@ -302,20 +307,24 @@ final class PanelModel: ObservableObject {
         return false
     }
 
-    func quitGroup(_ group: AppGroup, force: Bool) {
+    func quitGroup(_ group: AppGroup, force: Bool, actionID: String? = nil) {
         let rows = group.processes
         let name = group.name
+        if let actionID { busyIDs.insert(actionID) }
         Task { [weak self] in
             guard let self else { return }
+            defer { if let actionID { self.busyIDs.remove(actionID) } }
             let outcome = force ? await actions.forceQuit(rows) : await actions.quit(rows)
             show(toast: Self.message(for: outcome, name: name, forced: force))
         }
     }
 
-    func quitLeftovers(_ trees: [LeftoverTree], force: Bool = false) {
+    func quitLeftovers(_ trees: [LeftoverTree], force: Bool = false, actionID: String? = nil) {
         guard !trees.isEmpty else { return }
+        if let actionID { busyIDs.insert(actionID) }
         Task { [weak self] in
             guard let self else { return }
+            defer { if let actionID { self.busyIDs.remove(actionID) } }
             var goneCount = 0
             var messages: [String] = []
             for t in trees {
